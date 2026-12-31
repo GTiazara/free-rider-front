@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeNavigationCameraPadding,
   computeSmoothingDurationMs,
   createNavigationPose,
   DEFAULT_NAVIGATION_ZOOM,
@@ -12,7 +13,9 @@ import {
   MAX_SMOOTHING_DURATION_MS,
   MIN_NAVIGATION_ZOOM,
   MIN_SMOOTHING_DURATION_MS,
+  NAVIGATION_MARKER_SCREEN_RATIO,
   navigationZoomForSpeed,
+  resolveMarkerRotation,
   shortestHeadingDelta,
 } from './navigationSmoothing';
 
@@ -37,6 +40,92 @@ describe('lissage de navigation', () => {
     expect(interpolateHeading(350, 10, -2)).toBe(350);
     expect(interpolateHeading(350, 10, 5)).toBe(10);
     expect(interpolateHeading(10, 350, 0.5)).toBe(0);
+  });
+
+  it('oriente la flèche relativement à la rotation de la carte, pas en cap absolu', () => {
+    // Carte « cap en haut » : bearing = heading → la flèche pointe vers le haut.
+    expect(resolveMarkerRotation(0, 0)).toBe(0);
+    expect(resolveMarkerRotation(90, 90)).toBe(0);
+    expect(resolveMarkerRotation(180, 180)).toBe(0);
+    expect(resolveMarkerRotation(359, 359)).toBe(0);
+
+    // Carte nord en haut : la flèche indique le cap géographique.
+    expect(resolveMarkerRotation(90, 0)).toBe(90);
+    expect(resolveMarkerRotation(180, 0)).toBe(180);
+    expect(resolveMarkerRotation(270, 0)).toBe(270);
+
+    // Carte pivotée par l'utilisateur : la flèche reste alignée sur le terrain.
+    expect(resolveMarkerRotation(90, 45)).toBe(45);
+    expect(resolveMarkerRotation(45, 90)).toBe(315);
+    expect(resolveMarkerRotation(10, 350)).toBe(20);
+    expect(resolveMarkerRotation(350, 10)).toBe(340);
+
+    // Cap inconnu ou rotation invalide : repli neutre vers le haut.
+    expect(resolveMarkerRotation(null, 45)).toBe(0);
+    expect(resolveMarkerRotation(Number.NaN, 45)).toBe(0);
+    expect(resolveMarkerRotation(90, Number.NaN)).toBe(90);
+    expect(resolveMarkerRotation(90, undefined)).toBe(90);
+  });
+
+  it('place le marqueur sous le centre de l’écran pour anticiper la route à venir', () => {
+    const viewportHeight = 800;
+    const markerY = (padding: { top: number; bottom: number }) =>
+      padding.top + (viewportHeight - padding.top - padding.bottom) / 2;
+
+    const base = computeNavigationCameraPadding({
+      viewportHeight,
+      topInset: 120,
+      bottomInset: 80,
+      left: 24,
+      right: 32,
+    });
+    expect(base.left).toBe(24);
+    expect(base.right).toBe(32);
+    expect(base.top).toBeGreaterThan(base.bottom);
+    expect(markerY(base) / viewportHeight).toBeCloseTo(NAVIGATION_MARKER_SCREEN_RATIO, 2);
+
+    // Une notice plus haute réserve plus de marge basse sans déplacer le marqueur.
+    const withNotices = computeNavigationCameraPadding({
+      viewportHeight,
+      topInset: 120,
+      bottomInset: 150,
+    });
+    expect(markerY(withNotices)).toBeCloseTo(markerY(base), 0);
+
+    // Un HUD démesuré est plafonné pour conserver une zone cartographique utile.
+    const huge = computeNavigationCameraPadding({
+      viewportHeight,
+      topInset: 120,
+      bottomInset: 5000,
+    });
+    expect(huge.bottom).toBeLessThan(viewportHeight);
+    expect(viewportHeight - huge.top - huge.bottom).toBeGreaterThanOrEqual(
+      Math.floor(viewportHeight * 0.22) - 1,
+    );
+
+    // Petit écran paysage : le marqueur reste dans la carte, sans padding absurde.
+    const landscape = computeNavigationCameraPadding({
+      viewportHeight: 300,
+      topInset: 120,
+      bottomInset: 70,
+    });
+    const landscapeMarkerY =
+      landscape.top + (300 - landscape.top - landscape.bottom) / 2;
+    expect(landscapeMarkerY).toBeGreaterThanOrEqual(0);
+    expect(landscapeMarkerY).toBeLessThanOrEqual(300);
+    expect(300 - landscape.top - landscape.bottom).toBeGreaterThan(0);
+
+    // Valeurs invalides : repli sûr sans NaN.
+    const fallback = computeNavigationCameraPadding({
+      viewportHeight: Number.NaN,
+      topInset: Number.NaN,
+      bottomInset: Number.NaN,
+      left: Number.NaN,
+      right: Number.NaN,
+    });
+    for (const value of Object.values(fallback)) expect(Number.isFinite(value)).toBe(true);
+    expect(fallback.left).toBe(28);
+    expect(fallback.right).toBe(28);
   });
 
   it('interpole les coordonnées et applique une courbe de sortie douce', () => {

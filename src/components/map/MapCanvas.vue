@@ -7,10 +7,13 @@ import type { GeocodingPlace, MapCoords, MapStatus, MapViewportState } from '@/t
 import type { RouteOption, RouteOriginMode } from '@/types/routing';
 import { haversineDistanceMeters, normalizeBearing } from '@/utils/navigation';
 import {
+  computeNavigationCameraPadding,
   computeSmoothingDurationMs,
   createNavigationPose,
   easeOutCubic,
   interpolateNavigationPose,
+  resolveMarkerRotation,
+  type NavigationCameraPadding,
   type NavigationPose,
 } from '@/utils/navigationSmoothing';
 import { buildRouteFeatureCollection, collectRoutePoints } from '@/utils/routeGeometry';
@@ -109,6 +112,11 @@ function createUserMarkerElement(): HTMLDivElement {
   return el;
 }
 
+function currentMapBearing(): number {
+  const bearing = map?.getBearing();
+  return typeof bearing === 'number' && Number.isFinite(bearing) ? bearing : 0;
+}
+
 function syncUserMarkerMode(headingOverride?: number | null) {
   if (!userMarker) return;
   const el = userMarker.getElement();
@@ -116,11 +124,18 @@ function syncUserMarkerMode(headingOverride?: number | null) {
   const arrow = el.querySelector<HTMLElement>('.fr-user-marker-arrow');
   if (!arrow) return;
   const headingSource = headingOverride !== undefined ? headingOverride : props.navigationHeading;
-  const heading =
-    typeof headingSource === 'number' && Number.isFinite(headingSource)
-      ? normalizeBearing(headingSource)
-      : 0;
-  arrow.style.transform = `rotate(${heading}deg)`;
+  const hasHeading = typeof headingSource === 'number' && Number.isFinite(headingSource);
+  const heading = hasHeading ? normalizeBearing(headingSource) : null;
+  const mapBearing = normalizeBearing(currentMapBearing());
+  // La caméra de navigation est déjà orientée « cap en haut » (bearing =
+  // heading) : la flèche doit rester alignée sur le haut de l'écran, et
+  // suivre la rotation réelle de la carte si l'utilisateur la fait pivoter.
+  const rotation = resolveMarkerRotation(heading, mapBearing);
+  const displayedRotation = Math.round(rotation * 100) / 100;
+  arrow.style.transform = `rotate(${displayedRotation}deg)`;
+  el.dataset.heading = heading === null ? '' : heading.toFixed(2);
+  el.dataset.mapBearing = mapBearing.toFixed(2);
+  el.dataset.arrowRotation = displayedRotation.toFixed(2);
 }
 
 function updateUserMarker(
@@ -157,13 +172,19 @@ function handleUserCameraInteraction(event?: { originalEvent?: unknown }) {
   setNavigationFollowing(false);
 }
 
-function navigationPaddingValues() {
-  return {
-    top: Math.max(0, props.navigationPadding?.top ?? 148),
-    right: Math.max(0, props.navigationPadding?.right ?? 28),
-    bottom: Math.max(0, props.navigationPadding?.bottom ?? 220),
-    left: Math.max(0, props.navigationPadding?.left ?? 28),
-  };
+function navigationPaddingValues(): NavigationCameraPadding {
+  const topInset = Math.max(0, props.navigationPadding?.top ?? 148);
+  const bottomInset = Math.max(0, props.navigationPadding?.bottom ?? 96);
+  const left = Math.max(0, props.navigationPadding?.left ?? 28);
+  const right = Math.max(0, props.navigationPadding?.right ?? 28);
+  const containerHeight = map?.getContainer().clientHeight || 0;
+  return computeNavigationCameraPadding({
+    viewportHeight: containerHeight || (typeof window !== 'undefined' ? window.innerHeight : 640),
+    topInset,
+    bottomInset,
+    left,
+    right,
+  });
 }
 
 function currentTimeMs(): number {
@@ -607,6 +628,9 @@ onMounted(() => {
   map.on('rotate', () => {
     if (!map) return;
     emit('bearingChange', map.getBearing());
+    // Une rotation manuelle de la carte change l'angle écran de la flèche
+    // même sans nouveau relevé GPS : on la réoriente immédiatement.
+    syncUserMarkerMode(renderedPose?.heading ?? props.navigationHeading);
   });
 });
 

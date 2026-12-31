@@ -85,6 +85,8 @@ interface SetupOptions {
   storage?: NavigationStorage;
   gpsStaleTimeoutMs?: number;
   startTime?: number;
+  simulationTimeScale?: number;
+  simulationTickMs?: number;
 }
 
 function setup(options: SetupOptions = {}) {
@@ -128,6 +130,8 @@ function setup(options: SetupOptions = {}) {
     now: () => currentTime,
     rerouteCooldownMs: options.cooldownMs ?? 4000,
     gpsStaleTimeoutMs: options.gpsStaleTimeoutMs,
+    simulationTimeScale: options.simulationTimeScale,
+    simulationTickMs: options.simulationTickMs,
   });
 
   function emitSample(overrides: Partial<GeolocationSample> = {}) {
@@ -710,5 +714,171 @@ describe('useNavigation', () => {
 
     navigation.stop();
     expect(raw.getItem(NAVIGATION_STORAGE_KEY)).toBeNull();
+  });
+
+  it('simule une navigation complète sans GPS réel, sans persistance, jusqu’à l’arrivée', () => {
+    vi.useFakeTimers();
+    const { raw, navigationStorage } = createTestStorage();
+    const { navigation, watchPosition, voice, wakeLock, advanceTime } = setup({
+      storage: navigationStorage,
+      simulationTimeScale: 10,
+      simulationTickMs: 200,
+    });
+
+    const started = navigation.startSimulation({ route, destination });
+    expect(started).toBe(true);
+    expect(navigation.simulationTimeScale.value).toBe(10);
+    expect(navigation.simulationActive.value).toBe(true);
+    expect(navigation.status.value).toBe('navigating');
+    expect(navigation.isActive.value).toBe(true);
+    expect(navigation.gpsPending.value).toBe(false);
+    expect(watchPosition).not.toHaveBeenCalled();
+    expect(voice.speak).toHaveBeenCalledWith(step0.verbalInstruction, { interrupt: true });
+    expect(navigation.position.value).toEqual(A);
+    expect(navigation.speedMetersPerSecond.value).toBe(0);
+    expect(navigation.heading.value).not.toBeNull();
+    expect(raw.getItem(NAVIGATION_STORAGE_KEY)).toBeNull();
+
+    // Réessayer le GPS n'a aucun effet pendant une simulation.
+    navigation.retryGps();
+    expect(watchPosition).not.toHaveBeenCalled();
+
+    let ticks = 0;
+    let sawProgress = false;
+    while (navigation.status.value !== 'arrived' && ticks < 400) {
+      advanceTime(200);
+      vi.advanceTimersByTime(200);
+      ticks += 1;
+      const arrived = navigation.progress.value?.arrived === true;
+      if (!arrived && (navigation.progress.value?.progressMeters ?? 0) > 50) {
+        sawProgress = true;
+        expect(navigation.simulationActive.value).toBe(true);
+        expect(navigation.gpsStale.value).toBe(false);
+        expect(navigation.gpsError.value).toBeNull();
+        expect(raw.getItem(NAVIGATION_STORAGE_KEY)).toBeNull();
+      }
+    }
+
+    expect(ticks).toBeLessThan(400);
+    expect(sawProgress).toBe(true);
+    expect(navigation.status.value).toBe('arrived');
+    expect(navigation.simulationActive.value).toBe(false);
+    expect(navigation.progress.value?.arrived).toBe(true);
+    expect(navigation.progress.value?.progressRatio).toBeGreaterThan(0.9);
+    expect(navigation.speedMetersPerSecond.value).not.toBeNull();
+    expect(navigation.progress.value?.distanceFromRouteMeters).toBeLessThan(1);
+    expect(watchPosition).not.toHaveBeenCalled();
+    expect(raw.getItem(NAVIGATION_STORAGE_KEY)).toBeNull();
+    expect(wakeLock.acquire).toHaveBeenCalledTimes(1);
+    expect(wakeLock.release).toHaveBeenCalledTimes(1);
+    expect(voice.speak).toHaveBeenLastCalledWith(fr.navigation.voice.arrival, { interrupt: true });
+
+    const arrivedPosition = navigation.position.value;
+    advanceTime(400);
+    vi.advanceTimersByTime(400);
+    expect(navigation.position.value).toEqual(arrivedPosition);
+    expect(navigation.status.value).toBe('arrived');
+  });
+
+  it('démarre la simulation en temps réel (×1) et accélère en direct jusqu’à ×10', () => {
+    vi.useFakeTimers();
+    const { navigation, watchPosition, advanceTime } = setup({ simulationTickMs: 200 });
+    expect(navigation.simulationTimeScale.value).toBe(1);
+
+    expect(navigation.startSimulation({ route, destination })).toBe(true);
+    expect(navigation.simulationTimeScale.value).toBe(1);
+
+    // Deux secondes réelles en temps réel : la progression reste celle d’un
+    // véhicule qui accélère depuis l’arrêt (quelques mètres), pas ×10.
+    for (let index = 0; index < 10; index += 1) {
+      advanceTime(200);
+      vi.advanceTimersByTime(200);
+    }
+    const realtimeProgress = navigation.progress.value?.progressMeters ?? 0;
+    expect(realtimeProgress).toBeGreaterThan(0);
+    expect(realtimeProgress).toBeLessThan(25);
+    expect(navigation.status.value).toBe('navigating');
+
+    expect(navigation.setSimulationTimeScale(10)).toBe(10);
+    expect(navigation.simulationTimeScale.value).toBe(10);
+    let ticks = 0;
+    while (navigation.status.value !== 'arrived' && ticks < 200) {
+      advanceTime(200);
+      vi.advanceTimersByTime(200);
+      ticks += 1;
+      expect(navigation.speedMetersPerSecond.value ?? 0).toBeLessThanOrEqual(33 / 3.6);
+    }
+    expect(ticks).toBeLessThan(200);
+    expect(navigation.status.value).toBe('arrived');
+    // À l’arrivée, le multiplicateur revient à la valeur de base (×1).
+    expect(navigation.simulationTimeScale.value).toBe(1);
+    expect(watchPosition).not.toHaveBeenCalled();
+  });
+
+  it('borne la vitesse de simulation et la réinitialise au démarrage et à l’arrêt', () => {
+    vi.useFakeTimers();
+    const { navigation, advanceTime } = setup({
+      simulationTimeScale: 4,
+      simulationTickMs: 200,
+    });
+    expect(navigation.simulationTimeScale.value).toBe(4);
+    expect(navigation.startSimulation({ route, destination })).toBe(true);
+    expect(navigation.simulationTimeScale.value).toBe(4);
+    advanceTime(200);
+    vi.advanceTimersByTime(200);
+    expect(navigation.setSimulationTimeScale(2)).toBe(2);
+    expect(navigation.setSimulationTimeScale(5)).toBe(5);
+    expect(navigation.setSimulationTimeScale(50)).toBe(10);
+    expect(navigation.setSimulationTimeScale(0)).toBe(1);
+    expect(navigation.simulationTimeScale.value).toBe(1);
+    expect(navigation.setSimulationTimeScale(7)).toBe(7);
+
+    navigation.stop();
+    expect(navigation.status.value).toBe('idle');
+    expect(navigation.simulationTimeScale.value).toBe(4);
+
+    // Un nouveau démarrage repart de la valeur de base, pas du dernier réglage.
+    expect(navigation.startSimulation({ route, destination })).toBe(true);
+    expect(navigation.simulationTimeScale.value).toBe(4);
+  });
+
+  it('arrête la simulation proprement et ignore les ticks restants', () => {
+    vi.useFakeTimers();
+    const { navigation, watchPosition, advanceTime } = setup({
+      simulationTimeScale: 10,
+      simulationTickMs: 200,
+    });
+    expect(navigation.startSimulation({ route, destination })).toBe(true);
+
+    for (let i = 0; i < 5; i += 1) {
+      advanceTime(200);
+      vi.advanceTimersByTime(200);
+    }
+    expect(navigation.position.value).not.toBeNull();
+    expect(navigation.progress.value?.progressMeters).toBeGreaterThan(0);
+
+    navigation.stop();
+    expect(navigation.status.value).toBe('idle');
+    expect(navigation.simulationActive.value).toBe(false);
+    expect(navigation.position.value).toBeNull();
+    expect(navigation.progress.value).toBeNull();
+
+    advanceTime(2000);
+    vi.advanceTimersByTime(2000);
+    expect(navigation.status.value).toBe('idle');
+    expect(navigation.position.value).toBeNull();
+    expect(watchPosition).not.toHaveBeenCalled();
+  });
+
+  it('refuse de démarrer la simulation avec une géométrie inutilisable', () => {
+    const { navigation, watchPosition } = setup();
+    const started = navigation.startSimulation({
+      route: { ...route, geometry: [] },
+      destination,
+    });
+    expect(started).toBe(false);
+    expect(navigation.status.value).toBe('idle');
+    expect(navigation.simulationActive.value).toBe(false);
+    expect(watchPosition).not.toHaveBeenCalled();
   });
 });

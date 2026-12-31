@@ -22,7 +22,6 @@ import {
   type RouteOption,
 } from '@/types/routing';
 import {
-  bearingDegrees,
   buildStartInstruction,
   computeNavigationState,
   createVoiceAnnouncementState,
@@ -35,13 +34,19 @@ import {
   isGpsSampleStaleByAge,
   isPlausibleGpsMove,
   MAX_GPS_ACCURACY_METERS,
-  normalizeBearing,
+  resolveNavigationHeading,
   sanitizeGpsAccuracyMeters,
   sanitizeGpsSpeedMetersPerSecond,
   selectVoiceAnnouncement,
   type NavigationState,
   type VoiceAnnouncementState,
 } from '@/utils/navigation';
+import {
+  createNavigationSimulation,
+  normalizeSimulationTimeScale,
+  SIMULATION_TICK_INTERVAL_MS,
+  type NavigationSimulation,
+} from '@/utils/navigationSimulation';
 
 export type { NavigationRoutingContext } from '@/types/routing';
 
@@ -71,17 +76,12 @@ export interface UseNavigationOptions {
   rerouteCooldownMs?: number;
   gpsStaleTimeoutMs?: number;
   watchOptions?: GeolocationWatchOptions;
+  simulationTimeScale?: number;
+  simulationTickMs?: number;
 }
-
-const MIN_MOVEMENT_FOR_HEADING_METERS = 2;
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
-}
-
-function normalizeSampleHeading(raw: number | null | undefined): number | null {
-  if (!isFiniteNumber(raw) || raw < 0) return null;
-  return normalizeBearing(raw);
 }
 
 export function useNavigation(options: UseNavigationOptions) {
@@ -103,6 +103,7 @@ export function useNavigation(options: UseNavigationOptions) {
   const offRouteConfirmations = Math.max(1, Math.trunc(options.offRouteConfirmations ?? 2));
   const rerouteCooldownMs = Math.max(0, options.rerouteCooldownMs ?? 4000);
   const gpsStaleTimeoutMs = Math.max(50, options.gpsStaleTimeoutMs ?? GPS_STALE_TIMEOUT_MS);
+  const baseSimulationTimeScale = normalizeSimulationTimeScale(options.simulationTimeScale);
 
   const status = ref<NavigationStatus>('idle');
   const route = ref<RouteOption | null>(null);
@@ -119,6 +120,8 @@ export function useNavigation(options: UseNavigationOptions) {
   const notice = ref('');
   const rerouteError = ref('');
   const rerouteCount = ref(0);
+  const simulationActive = ref(false);
+  const simulationTimeScale = ref(baseSimulationTimeScale);
 
   const isActive = computed(
     () =>
@@ -136,6 +139,9 @@ export function useNavigation(options: UseNavigationOptions) {
   let lastAcceptedTimestamp: number | null = null;
   let staleTimer: ReturnType<typeof setTimeout> | null = null;
   let lifecycleAttached = false;
+  let simulation: NavigationSimulation | null = null;
+  let simulationTimer: ReturnType<typeof setInterval> | null = null;
+  let lastSimulationTickAt = 0;
 
   function speak(text: string) {
     if (!voiceEnabled.value || !text) return;
@@ -159,6 +165,54 @@ export function useNavigation(options: UseNavigationOptions) {
     if (staleTimer !== null) {
       clearTimeout(staleTimer);
       staleTimer = null;
+    }
+  }
+
+  function stopSimulation() {
+    if (simulationTimer !== null) {
+      clearInterval(simulationTimer);
+      simulationTimer = null;
+    }
+    simulation = null;
+    simulationActive.value = false;
+    simulationTimeScale.value = baseSimulationTimeScale;
+  }
+
+  function emitSimulationSample() {
+    const currentSimulation = simulation;
+    if (!currentSimulation) return;
+    const sample = currentSimulation.sample();
+    handleSample({
+      lat: sample.position.lat,
+      lon: sample.position.lon,
+      accuracy: sample.accuracyMeters,
+      heading: sample.heading,
+      speed: sample.speedMetersPerSecond,
+      timestamp: now(),
+    });
+  }
+
+  function tickSimulation() {
+    const currentSimulation = simulation;
+    if (!currentSimulation) return;
+    if (status.value !== 'navigating' && status.value !== 'recalculating') {
+      stopSimulation();
+      return;
+    }
+    const currentTime = now();
+    const deltaMs = Math.max(0, currentTime - lastSimulationTickAt);
+    lastSimulationTickAt = currentTime;
+    const sample = currentSimulation.advance(deltaMs);
+    handleSample({
+      lat: sample.position.lat,
+      lon: sample.position.lon,
+      accuracy: sample.accuracyMeters,
+      heading: sample.heading,
+      speed: sample.speedMetersPerSecond,
+      timestamp: currentTime,
+    });
+    if (currentSimulation.done || !isActive.value) {
+      stopSimulation();
     }
   }
 
@@ -210,6 +264,7 @@ export function useNavigation(options: UseNavigationOptions) {
   }
 
   function buildSnapshot(): NavigationSnapshot | null {
+    if (simulationActive.value) return null;
     if (status.value !== 'navigating' && status.value !== 'recalculating') return null;
     const currentRoute = route.value;
     const currentDestination = destination.value;
@@ -319,12 +374,13 @@ export function useNavigation(options: UseNavigationOptions) {
     const movedDistance = previous ? haversineDistanceMeters(previous, nextPosition) : 0;
     position.value = nextPosition;
 
-    const sampleHeading = normalizeSampleHeading(sample.heading);
-    if (sampleHeading !== null) {
-      heading.value = sampleHeading;
-    } else if (previous && movedDistance >= MIN_MOVEMENT_FOR_HEADING_METERS) {
-      heading.value = bearingDegrees(previous, nextPosition);
-    }
+    const sampleHeading = resolveNavigationHeading(
+      sample.heading,
+      previous,
+      nextPosition,
+      heading.value,
+    );
+    heading.value = sampleHeading;
 
     const sanitizedSpeed = sanitizeGpsSpeedMetersPerSecond(sample.speed);
     speedMetersPerSecond.value =
@@ -361,6 +417,7 @@ export function useNavigation(options: UseNavigationOptions) {
         notice.value = '';
         rerouteError.value = '';
         stopWatch();
+        stopSimulation();
         clearStaleTimer();
         resetGpsStale();
         wakeLock.release();
@@ -386,6 +443,7 @@ export function useNavigation(options: UseNavigationOptions) {
   }
 
   async function triggerReroute() {
+    if (simulationActive.value) return;
     if (status.value !== 'navigating' || rerouteInFlight) return;
     const currentPosition = position.value;
     const currentDestination = destination.value;
@@ -452,7 +510,7 @@ export function useNavigation(options: UseNavigationOptions) {
     }
   }
 
-  function start(payload: NavigationStartPayload) {
+  function resetSessionState(payload: NavigationStartPayload) {
     stopWatch();
     clearStaleTimer();
     runToken += 1;
@@ -476,16 +534,57 @@ export function useNavigation(options: UseNavigationOptions) {
     voiceState = createVoiceAnnouncementState(true);
     storage.clear();
     attachLifecycle();
+  }
+
+  function start(payload: NavigationStartPayload) {
+    stopSimulation();
+    resetSessionState(payload);
     persist();
     wakeLock.acquire();
     speak(buildStartInstruction(payload.route));
     beginWatch();
   }
 
+  function startSimulation(payload: NavigationStartPayload): boolean {
+    const created = createNavigationSimulation(payload.route, {
+      timeScale: baseSimulationTimeScale,
+    });
+    if (!created) return false;
+    stopSimulation();
+    resetSessionState(payload);
+    simulationActive.value = true;
+    simulation = created;
+    simulationTimeScale.value = created.timeScale;
+    wakeLock.acquire();
+    speak(buildStartInstruction(payload.route));
+    lastSimulationTickAt = now();
+    emitSimulationSample();
+    if (status.value === 'navigating' && !created.done && simulation === created) {
+      const tickMs = Math.max(20, options.simulationTickMs ?? SIMULATION_TICK_INTERVAL_MS);
+      simulationTimer = setInterval(tickSimulation, tickMs);
+    }
+    return true;
+  }
+
+  function setSimulationTimeScale(scale: number): number {
+    if (simulation) {
+      simulationTimeScale.value = simulation.setTimeScale(scale);
+      if (simulationActive.value) {
+        // Le prochain tick ne doit pas appliquer le nouveau facteur au temps
+        // écoulé depuis le tick précédent.
+        lastSimulationTickAt = now();
+      }
+    } else {
+      simulationTimeScale.value = normalizeSimulationTimeScale(scale, baseSimulationTimeScale);
+    }
+    return simulationTimeScale.value;
+  }
+
   function restore(): RestoredNavigation | null {
     if (status.value !== 'idle') return null;
     const snapshot = storage.load(now());
     if (!snapshot) return null;
+    stopSimulation();
     stopWatch();
     clearStaleTimer();
     runToken += 1;
@@ -520,6 +619,7 @@ export function useNavigation(options: UseNavigationOptions) {
   }
 
   function resetRuntimeState() {
+    stopSimulation();
     status.value = 'idle';
     route.value = null;
     destination.value = null;
@@ -567,6 +667,7 @@ export function useNavigation(options: UseNavigationOptions) {
   }
 
   function retryGps() {
+    if (simulationActive.value) return;
     if (status.value !== 'navigating' && status.value !== 'recalculating') return;
     beginWatch();
   }
@@ -599,8 +700,12 @@ export function useNavigation(options: UseNavigationOptions) {
     notice: readonly(notice),
     rerouteError: readonly(rerouteError),
     rerouteCount: readonly(rerouteCount),
+    simulationActive: readonly(simulationActive),
+    simulationTimeScale: readonly(simulationTimeScale),
     isActive,
     start,
+    startSimulation,
+    setSimulationTimeScale,
     restore,
     stop,
     retryGps,

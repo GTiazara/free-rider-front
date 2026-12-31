@@ -59,19 +59,95 @@ function mountPanel(overrides: Record<string, unknown> = {}) {
 }
 
 describe('NavigationPanel', () => {
-  it('affiche vitesse, distance, durée, ETA et destination, puis émet stop', async () => {
+  it('affiche les indicateurs essentiels en bas et ouvre vitesse, distance, durée, ETA, destination puis arrêt via le speed-dial', async () => {
     const wrapper = mountPanel();
 
     expect(wrapper.find('.nav-speed').text()).toBe('45 km/h');
-    expect(wrapper.find('.nav-remaining-distance').text()).toBe('1,2 km');
     expect(wrapper.find('.nav-remaining-duration').text()).toBe('8 min');
+    expect(wrapper.find('.nav-dial-panel').isVisible()).toBe(false);
+    const toggle = wrapper.find('.nav-dial-toggle');
+    expect(toggle.attributes('aria-expanded')).toBe('false');
+    expect(toggle.attributes('aria-label')).toBe(fr.navigation.dialOpenAriaLabel);
+    expect(toggle.attributes('aria-controls')).toBe('nav-dial-details');
+
+    await toggle.trigger('click');
+    expect(toggle.attributes('aria-expanded')).toBe('true');
+    expect(toggle.attributes('aria-label')).toBe(fr.navigation.dialCloseAriaLabel);
+    const panelStyleWhenOpen = wrapper.find('.nav-dial-panel').attributes('style') ?? '';
+    expect(panelStyleWhenOpen).not.toContain('display: none');
+    expect(wrapper.find('.nav-remaining-distance').text()).toBe('1,2 km');
     expect(wrapper.find('.nav-eta').text()).toMatch(/^\d{2}:\d{2}$/);
     expect(wrapper.text()).toContain(fr.navigation.destinationLabel);
     expect(wrapper.text()).toContain('Place Bellecour');
     expect(wrapper.find('.nav-stop-btn').text()).toContain(fr.navigation.stop);
 
+    await toggle.trigger('click');
+    expect(toggle.attributes('aria-expanded')).toBe('false');
+    expect(wrapper.find('.nav-dial-panel').attributes('style') ?? '').toContain('display: none');
+
+    await toggle.trigger('click');
     await wrapper.find('.nav-stop-btn').trigger('click');
     expect(wrapper.emitted('stop')).toHaveLength(1);
+    expect(wrapper.find('.nav-dial-toggle').attributes('aria-expanded')).toBe('false');
+  });
+
+  it('regroupe la vitesse instantanée et la limitation dans des cadrans ronds dédiés en bas à gauche', () => {
+    const limitedStep: RouteStep = { ...step, speedLimitKmh: 50 };
+    const limitedProgress: NavigationState = {
+      ...progress,
+      steps: [limitedStep],
+      currentStep: limitedStep,
+    };
+    const wrapper = mountPanel({
+      progress: limitedProgress,
+      speedMetersPerSecond: 12.5,
+    });
+
+    const cluster = wrapper.find('.nav-speed-cluster');
+    expect(cluster.exists()).toBe(true);
+    expect(cluster.attributes('aria-label')).toBe(fr.navigation.speedClusterAriaLabel);
+
+    const speed = cluster.find('.nav-speed');
+    expect(speed.exists()).toBe(true);
+    expect(speed.attributes('role')).toBe('img');
+    expect(speed.attributes('aria-label')).toBe(
+      fr.navigation.speedValueAriaLabel.replace('{speed}', '45 km/h'),
+    );
+    expect(speed.find('.nav-speed-value').text()).toBe('45');
+    expect(speed.find('.nav-speed-unit').text()).toBe(fr.navigation.speedUnit);
+    expect(speed.text()).toBe('45 km/h');
+    expect(speed.attributes('style') ?? '').toContain('--nav-speed-progress: 72%');
+    expect(speed.classes()).not.toContain('nav-speed--overspeed');
+
+    const limit = cluster.find('.nav-speed-limit');
+    expect(limit.exists()).toBe(true);
+    expect(limit.attributes('role')).toBe('img');
+    expect(limit.find('.nav-speed-limit-sign').text()).toBe('50');
+    expect(limit.text()).toContain(
+      `${fr.navigation.speedLimitShort} 50 ${fr.navigation.speedUnit}`,
+    );
+    expect(limit.classes()).not.toContain('nav-speed-limit--exceeded');
+
+    // Le résumé compact ne garde que le temps restant et le speed-dial.
+    const summary = wrapper.find('.nav-summary');
+    expect(summary.find('.nav-speed').exists()).toBe(false);
+    expect(summary.find('.nav-speed-limit').exists()).toBe(false);
+    expect(summary.find('.nav-remaining-duration').text()).toBe('8 min');
+    expect(summary.find('.nav-dial-toggle').exists()).toBe(true);
+    expect(wrapper.find('.nav-speed-cluster').element.closest('.nav-bottom')).not.toBeNull();
+
+    // En survitesse, le cadran de vitesse et la limitation passent en alerte.
+    const fast = mountPanel({
+      progress: limitedProgress,
+      speedMetersPerSecond: 20,
+    });
+    expect(fast.find('.nav-speed').classes()).toContain('nav-speed--overspeed');
+    expect(fast.find('.nav-speed-limit').classes()).toContain('nav-speed-limit--exceeded');
+
+    // Sans limitation connue, seul le cadran de vitesse est affiché.
+    const noLimit = mountPanel({ speedMetersPerSecond: 20 });
+    expect(noLimit.find('.nav-speed-cluster .nav-speed').exists()).toBe(true);
+    expect(noLimit.find('.nav-speed-cluster .nav-speed-limit').exists()).toBe(false);
   });
 
   it('utilise les valeurs de l’itinéraire quand aucune progression n’est encore disponible', () => {
@@ -82,9 +158,13 @@ describe('NavigationPanel', () => {
     });
 
     expect(wrapper.find('.nav-speed').text()).toBe(fr.routing.unavailableValue);
+    expect(wrapper.find('.nav-speed-unit').exists()).toBe(false);
     expect(wrapper.find('.nav-remaining-distance').text()).toBe('1,3 km');
     expect(wrapper.find('.nav-remaining-duration').text()).toBe('8 min');
     expect(wrapper.find('.nav-waiting-gps').text()).toContain(fr.navigation.waitingGps);
+    // Les notices restent visibles sans ouvrir le speed-dial.
+    expect(wrapper.find('.nav-notices').exists()).toBe(true);
+    expect(wrapper.find('.nav-dial-panel').attributes('style') ?? '').toContain('display: none');
   });
 
   it('affiche l’état d’arrivée avec un bouton Terminer qui émet stop', async () => {
@@ -98,6 +178,7 @@ describe('NavigationPanel', () => {
     expect(wrapper.text()).toContain(fr.navigation.arrivedTitle);
     expect(wrapper.text()).toContain('Place Bellecour');
     expect(wrapper.find('.nav-summary').exists()).toBe(false);
+    expect(wrapper.find('.nav-dial-toggle').exists()).toBe(false);
     expect(wrapper.find('.nav-notices').exists()).toBe(false);
     const finish = wrapper.find('.nav-finish-btn');
     expect(finish.text()).toContain(fr.navigation.finish);
@@ -205,6 +286,47 @@ describe('NavigationPanel', () => {
 
     const arrivedStale = mountPanel({ status: 'arrived', gpsStale: true });
     expect(arrivedStale.find('.nav-gps-stale').exists()).toBe(false);
+  });
+
+  it('affiche la notice de simulation en cours, son sélecteur ×1…×10 et la masque à l’arrivée', async () => {
+    const active = mountPanel({ simulation: true });
+    const notice = active.find('.nav-simulation');
+    expect(notice.exists()).toBe(true);
+    expect(notice.text()).toContain(fr.navigation.simulation.active);
+    expect(notice.attributes('role')).toBe('status');
+    expect(active.find('.nav-waiting-gps').exists()).toBe(false);
+
+    const select = notice.find('select.nav-simulation-scale');
+    expect(select.exists()).toBe(true);
+    expect(select.attributes('aria-label')).toBe(fr.navigation.simulation.timeScaleAriaLabel);
+    expect((select.element as HTMLSelectElement).value).toBe('1');
+    const options = select.findAll('option');
+    expect(options).toHaveLength(10);
+    expect(options.map(option => option.text())).toEqual([
+      fr.navigation.simulation.timeScaleRealtimeOption,
+      '×2',
+      '×3',
+      '×4',
+      '×5',
+      '×6',
+      '×7',
+      '×8',
+      '×9',
+      '×10',
+    ]);
+
+    await select.setValue('4');
+    expect(active.emitted('set-simulation-time-scale')).toEqual([[4]]);
+
+    const ten = mountPanel({ simulation: true, simulationTimeScale: 10 });
+    expect((ten.find('.nav-simulation-scale').element as HTMLSelectElement).value).toBe('10');
+
+    const inactive = mountPanel({ simulation: false });
+    expect(inactive.find('.nav-simulation').exists()).toBe(false);
+
+    const arrived = mountPanel({ simulation: true, status: 'arrived' });
+    expect(arrived.find('.nav-simulation').exists()).toBe(false);
+    expect(arrived.find('.nav-arrived').exists()).toBe(true);
   });
 
   it('affiche les états recalcul, hors ligne, erreur de recalcul et information', () => {

@@ -21,6 +21,15 @@ import {
   shortestHeadingDelta,
   type NavigationPose,
 } from './navigationSmoothing';
+import {
+  createNavigationSimulation,
+  DEFAULT_SIMULATION_TIME_SCALE,
+  MAX_SIMULATION_EFFECTIVE_SPEED_METERS_PER_SECOND,
+  MAX_SIMULATION_TIME_SCALE,
+  normalizeSimulationTimeScale,
+  SIMULATION_GPS_ACCURACY_METERS,
+  SIMULATION_TIME_SCALE_OPTIONS,
+} from './navigationSimulation';
 
 // Itinéraire simulé A → B : ~1,3 km plein est, en deux étapes.
 const A: MapCoords = { lat: 45.75, lon: 4.83 };
@@ -345,5 +354,308 @@ describe('simulation de navigation A → B à vitesses variées', () => {
     const aberrant = simulateRoute(2000, 1);
     expect(aberrant.arrived).toBe(true);
     expect(aberrant.samples.some(sample => sample.derivedSpeed !== null)).toBe(false);
+  });
+});
+
+describe('générateur de simulation de navigation', () => {
+  const TURN: MapCoords = { lat: A.lat, lon: 4.838 };
+
+  const turningRoute: RouteOption = {
+    id: 'tournant',
+    profile: 'car',
+    distanceMeters: 900,
+    durationSeconds: 90,
+    geometry: [A, TURN, B],
+    steps: [
+      { ...step0, geometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: 50 },
+      { ...step1, geometryIndex: 1, endGeometryIndex: 2, speedLimitKmh: 50 },
+    ],
+  };
+
+  it('refuse les géométries inutilisables', () => {
+    expect(createNavigationSimulation({ ...route, geometry: [] })).toBeNull();
+    expect(createNavigationSimulation({ ...route, geometry: [A] })).toBeNull();
+    expect(createNavigationSimulation({ ...route, geometry: [A, A] })).toBeNull();
+    expect(
+      createNavigationSimulation({
+        ...route,
+        geometry: [A, { lat: 200, lon: 4.83 }],
+      }),
+    ).toBeNull();
+  });
+
+  it('parcourt l’itinéraire du départ à l’arrivée avec des relevés réalistes et plausibles', () => {
+    const sim = createNavigationSimulation(turningRoute, { timeScale: 10 });
+    expect(sim).not.toBeNull();
+    expect(sim!.timeScale).toBeCloseTo(10, 5);
+    expect(sim!.routeLengthMeters).toBeCloseTo(
+      haversineDistanceMeters(A, TURN) + haversineDistanceMeters(TURN, B),
+      0,
+    );
+
+    const initial = sim!.sample();
+    expect(initial.position.lat).toBeCloseTo(A.lat, 6);
+    expect(initial.position.lon).toBeCloseTo(A.lon, 6);
+    expect(initial.speedMetersPerSecond).toBe(0);
+    expect(initial.accuracyMeters).toBe(SIMULATION_GPS_ACCURACY_METERS);
+    expect(initial.travelledMeters).toBe(0);
+    expect(initial.arrived).toBe(false);
+    expect(shortestHeadingDelta(initial.heading, bearingDegrees(A, TURN))).toBeCloseTo(0, 0);
+
+    let previous = initial;
+    let maxSpeed = 0;
+    let maxEffectiveSpeed = 0;
+    let sawEast = false;
+    let sawNorth = false;
+    let ticks = 0;
+    const maxTicks = 300;
+    while (!sim!.done && ticks < maxTicks) {
+      const next = sim!.advance(200);
+      ticks += 1;
+      expect(next.travelledMeters).toBeGreaterThanOrEqual(previous.travelledMeters - 1e-6);
+      expect(next.speedMetersPerSecond).toBeGreaterThanOrEqual(0);
+      expect(next.speedMetersPerSecond).toBeLessThanOrEqual(50 / 3.6 + 0.01);
+      maxSpeed = Math.max(maxSpeed, next.speedMetersPerSecond);
+      const moved = haversineDistanceMeters(previous.position, next.position);
+      const effectiveSpeed = moved / 0.2;
+      maxEffectiveSpeed = Math.max(maxEffectiveSpeed, effectiveSpeed);
+      expect(isPlausibleGpsMove(previous.position, next.position, 200)).toBe(true);
+      if (next.travelledMeters > 20 && next.travelledMeters < sim!.routeLengthMeters * 0.6) {
+        if (Math.abs(shortestHeadingDelta(next.heading, bearingDegrees(A, TURN))) < 5) {
+          sawEast = true;
+        }
+      }
+      if (next.travelledMeters > sim!.routeLengthMeters - 40) {
+        if (Math.abs(shortestHeadingDelta(next.heading, bearingDegrees(TURN, B))) < 5) {
+          sawNorth = true;
+        }
+      }
+      previous = next;
+    }
+
+    expect(sim!.done).toBe(true);
+    expect(ticks).toBeLessThan(maxTicks);
+    expect(maxSpeed).toBeGreaterThan(40 / 3.6);
+    expect(maxEffectiveSpeed).toBeLessThanOrEqual(
+      MAX_SIMULATION_EFFECTIVE_SPEED_METERS_PER_SECOND + 0.5,
+    );
+    expect(sawEast, 'cap est sur le premier tronçon').toBe(true);
+    expect(sawNorth, 'cap nord après le virage').toBe(true);
+
+    const final = sim!.sample();
+    expect(final.arrived).toBe(true);
+    expect(final.travelledMeters).toBeCloseTo(sim!.routeLengthMeters, 6);
+    expect(final.position.lat).toBeCloseTo(B.lat, 6);
+    expect(final.position.lon).toBeCloseTo(B.lon, 6);
+    expect(computeNavigationState(turningRoute, final.position).arrived).toBe(true);
+
+    // Une fois arrivé, l'état reste figé à destination.
+    const frozen = sim!.advance(1000);
+    expect(frozen.arrived).toBe(true);
+    expect(frozen.travelledMeters).toBe(final.travelledMeters);
+    expect(frozen.position).toEqual(final.position);
+    expect(sim!.advance(0).travelledMeters).toBe(final.travelledMeters);
+  });
+
+  it('adapte la vitesse au profil et respecte les limitations des étapes', () => {
+    // Voiture limitée à 90 km/h sur un long tronçon : atteint la limite sans la dépasser.
+    const fastRoute: RouteOption = {
+      id: 'rapide',
+      profile: 'car',
+      distanceMeters: 5000,
+      durationSeconds: 200,
+      geometry: [A, { lat: A.lat + 0.03, lon: A.lon }],
+      steps: [{ ...step0, geometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: 90 }],
+    };
+    const carSim = createNavigationSimulation(fastRoute, { timeScale: 10 })!;
+    let carMaxSpeed = 0;
+    for (let i = 0; i < 100 && !carSim.done; i += 1) {
+      const next = carSim.advance(200);
+      carMaxSpeed = Math.max(carMaxSpeed, next.speedMetersPerSecond);
+    }
+    expect(carMaxSpeed).toBeGreaterThan(85 / 3.6);
+    expect(carMaxSpeed).toBeLessThanOrEqual(90 / 3.6 + 0.01);
+
+    // Vélo et piéton : allure typique du profil, jamais celle d'une voiture.
+    const bikeSim = createNavigationSimulation(
+      { ...turningRoute, profile: 'bicycle', steps: [] },
+      { timeScale: 10 },
+    )!;
+    let bikeMaxSpeed = 0;
+    for (let i = 0; i < 80 && !bikeSim.done; i += 1) {
+      bikeMaxSpeed = Math.max(bikeMaxSpeed, bikeSim.advance(200).speedMetersPerSecond);
+    }
+    expect(bikeMaxSpeed).toBeGreaterThan(12 / 3.6);
+    expect(bikeMaxSpeed).toBeLessThanOrEqual(30 / 3.6 + 0.01);
+
+    const walkSim = createNavigationSimulation(
+      { ...turningRoute, profile: 'pedestrian', steps: [] },
+      { timeScale: 10 },
+    )!;
+    let walkMaxSpeed = 0;
+    for (let i = 0; i < 80 && !walkSim.done; i += 1) {
+      walkMaxSpeed = Math.max(walkMaxSpeed, walkSim.advance(200).speedMetersPerSecond);
+    }
+    expect(walkMaxSpeed).toBeGreaterThan(3 / 3.6);
+    expect(walkMaxSpeed).toBeLessThanOrEqual(5 / 3.6 + 0.01);
+  });
+
+  it('simule en temps réel (×1) par défaut et borne le multiplicateur entre ×1 et ×10', () => {
+    expect(DEFAULT_SIMULATION_TIME_SCALE).toBe(1);
+    expect(SIMULATION_TIME_SCALE_OPTIONS).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(normalizeSimulationTimeScale(undefined)).toBe(1);
+    expect(normalizeSimulationTimeScale(0)).toBe(1);
+    expect(normalizeSimulationTimeScale(4.4)).toBe(4);
+    expect(normalizeSimulationTimeScale(10)).toBe(10);
+    expect(normalizeSimulationTimeScale(42)).toBe(MAX_SIMULATION_TIME_SCALE);
+
+    const sim = createNavigationSimulation(turningRoute)!;
+    expect(sim.timeScale).toBe(1);
+
+    // À ×1, une seconde réelle correspond à une seconde simulée : l'accélération
+    // de 2,5 m/s² porte la vitesse à ~2,5 m/s après une seconde.
+    const afterOneSecond = sim.advance(1000);
+    expect(afterOneSecond.speedMetersPerSecond).toBeCloseTo(2.5, 1);
+    expect(afterOneSecond.travelledMeters).toBeGreaterThan(0);
+
+    let elapsedMs = 1000;
+    while (!sim.done && elapsedMs < 180_000) {
+      sim.advance(200);
+      elapsedMs += 200;
+    }
+    expect(sim.done).toBe(true);
+    const elapsedSeconds = elapsedMs / 1000;
+    expect(elapsedSeconds).toBeGreaterThanOrEqual(sim.estimatedDurationSeconds * 0.9);
+    expect(elapsedSeconds).toBeLessThanOrEqual(sim.estimatedDurationSeconds * 1.2);
+
+    const bounded = createNavigationSimulation(turningRoute)!;
+    expect(bounded.setTimeScale(2)).toBe(2);
+    expect(bounded.timeScale).toBe(2);
+    expect(bounded.setTimeScale(4)).toBe(4);
+    expect(bounded.setTimeScale(10)).toBe(10);
+    expect(bounded.setTimeScale(99)).toBe(MAX_SIMULATION_TIME_SCALE);
+    expect(bounded.setTimeScale(0)).toBe(1);
+    expect(createNavigationSimulation(turningRoute, { timeScale: 50 })!.timeScale).toBe(10);
+  });
+
+  it('applique immédiatement un changement de vitesse de simulation en cours de trajet', () => {
+    const fastRoute: RouteOption = {
+      id: 'rapide',
+      profile: 'car',
+      distanceMeters: 5000,
+      durationSeconds: 200,
+      geometry: [A, { lat: A.lat + 0.03, lon: A.lon }],
+      steps: [{ ...step0, geometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: 90 }],
+    };
+    const realtime = createNavigationSimulation(fastRoute)!;
+    const accelerated = createNavigationSimulation(fastRoute)!;
+    // 10 s réelles à ×1 : la voiture atteint sa vitesse cible de 90 km/h (25 m/s).
+    realtime.advance(10_000);
+    accelerated.advance(10_000);
+    expect(realtime.timeScale).toBe(1);
+    expect(realtime.sample().speedMetersPerSecond).toBeCloseTo(90 / 3.6, 1);
+    expect(accelerated.sample().speedMetersPerSecond).toBeCloseTo(90 / 3.6, 1);
+
+    const realtimeBefore = realtime.sample().travelledMeters;
+    const acceleratedBefore = accelerated.sample().travelledMeters;
+    accelerated.setTimeScale(4);
+    realtime.advance(200);
+    accelerated.advance(200);
+    const realtimeDelta = realtime.sample().travelledMeters - realtimeBefore;
+    const acceleratedDelta = accelerated.sample().travelledMeters - acceleratedBefore;
+    expect(acceleratedDelta / realtimeDelta).toBeCloseTo(4, 1);
+    // La vitesse affichée reste la vitesse du véhicule, pas la vitesse apparente ×4.
+    expect(accelerated.sample().speedMetersPerSecond).toBeCloseTo(90 / 3.6, 1);
+
+    const beforeTen = accelerated.sample().travelledMeters;
+    accelerated.setTimeScale(10);
+    accelerated.advance(200);
+    const tenDelta = accelerated.sample().travelledMeters - beforeTen;
+    expect(tenDelta / realtimeDelta).toBeCloseTo(10, 1);
+  });
+
+  it('respecte les limitations de chaque étape (30, 50 puis 90 km/h) sans les dépasser', () => {
+    const points: MapCoords[] = [
+      A,
+      { lat: A.lat + 0.008, lon: A.lon },
+      { lat: A.lat + 0.016, lon: A.lon },
+      { lat: A.lat + 0.024, lon: A.lon },
+    ];
+    const limits = [30, 50, 90];
+    const limitedRoute: RouteOption = {
+      id: 'limites',
+      profile: 'car',
+      distanceMeters: 2700,
+      durationSeconds: 180,
+      geometry: points,
+      steps: limits.map((limit, index) => ({
+        ...step0,
+        index,
+        geometryIndex: index,
+        endGeometryIndex: index + 1,
+        speedLimitKmh: limit,
+      })),
+    };
+    const segmentLength = haversineDistanceMeters(points[0], points[1]);
+    const sim = createNavigationSimulation(limitedRoute, { timeScale: 10 })!;
+    const reached = [false, false, false];
+    const maxByZone = [0, 0, 0];
+    let previous = sim.sample();
+    let ticks = 0;
+    while (!sim.done && ticks < 600) {
+      const next = sim.advance(200);
+      expect(isPlausibleGpsMove(previous.position, next.position, 200)).toBe(true);
+      expect(next.speedMetersPerSecond).toBeLessThanOrEqual(90 / 3.6 + 0.01);
+      for (let zone = 0; zone < limits.length; zone += 1) {
+        const start = zone * segmentLength;
+        const end = (zone + 1) * segmentLength;
+        if (next.travelledMeters > start + 160 && next.travelledMeters < end - 160) {
+          reached[zone] = true;
+          maxByZone[zone] = Math.max(maxByZone[zone], next.speedMetersPerSecond);
+        }
+      }
+      previous = next;
+      ticks += 1;
+    }
+    expect(sim.done).toBe(true);
+    for (let zone = 0; zone < limits.length; zone += 1) {
+      const target = limits[zone] / 3.6;
+      expect(reached[zone], `zone ${limits[zone]} km/h traversée`).toBe(true);
+      expect(maxByZone[zone]).toBeGreaterThan(target - 0.05);
+      expect(maxByZone[zone]).toBeLessThanOrEqual(target + 0.01);
+    }
+  });
+
+  it('borne l’accélération temporelle pour rester sous le seuil de plausibilité GPS', () => {
+    const highway: RouteOption = {
+      id: 'autoroute',
+      profile: 'car',
+      distanceMeters: 20_000,
+      durationSeconds: 600,
+      geometry: [A, { lat: A.lat + 0.1, lon: A.lon }],
+      steps: [{ ...step0, geometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: 300 }],
+    };
+    const sim = createNavigationSimulation(highway, { timeScale: 100 })!;
+    // La limite moteur (130 km/h) est respectée et le facteur est plafonné à ×10.
+    expect(sim.timeScale).toBe(MAX_SIMULATION_TIME_SCALE);
+    expect(sim.timeScale).toBeLessThanOrEqual(
+      MAX_SIMULATION_EFFECTIVE_SPEED_METERS_PER_SECOND / (130 / 3.6) + 1e-6,
+    );
+    let previous = sim.sample();
+    let maxEffective = 0;
+    let maxReported = 0;
+    for (let i = 0; i < 40 && !sim.done; i += 1) {
+      const next = sim.advance(200);
+      maxReported = Math.max(maxReported, next.speedMetersPerSecond);
+      const moved = haversineDistanceMeters(previous.position, next.position);
+      maxEffective = Math.max(maxEffective, moved / 0.2);
+      expect(isPlausibleGpsMove(previous.position, next.position, 200)).toBe(true);
+      previous = next;
+    }
+    expect(maxReported).toBeLessThanOrEqual(130 / 3.6 + 0.01);
+    expect(maxReported).toBeGreaterThan(120 / 3.6);
+    expect(maxEffective).toBeLessThanOrEqual(
+      MAX_SIMULATION_EFFECTIVE_SPEED_METERS_PER_SECOND + 0.5,
+    );
   });
 });

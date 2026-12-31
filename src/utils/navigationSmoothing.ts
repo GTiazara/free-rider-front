@@ -7,6 +7,28 @@ export const DEFAULT_SMOOTHING_DURATION_MS = 450;
 export const MIN_NAVIGATION_ZOOM = 7;
 export const MAX_NAVIGATION_ZOOM = 18;
 export const DEFAULT_NAVIGATION_ZOOM = 17;
+/**
+ * Position verticale cible du marqueur utilisateur, en fraction de la hauteur
+ * de la carte : sous le centre géométrique pour laisser plus de route à venir
+ * visible au-dessus du véhicule (anticipation).
+ */
+export const NAVIGATION_MARKER_SCREEN_RATIO = 0.68;
+
+export interface NavigationCameraPadding {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export interface NavigationCameraPaddingOptions {
+  viewportHeight: number;
+  topInset?: number;
+  bottomInset?: number;
+  left?: number;
+  right?: number;
+  markerScreenRatio?: number;
+}
 
 export interface NavigationPose {
   lat: number;
@@ -40,6 +62,71 @@ export function shortestHeadingDelta(fromDegrees: number, toDegrees: number): nu
 export function interpolateHeading(fromDegrees: number, toDegrees: number, t: number): number {
   const progress = clamp01(t);
   return normalizeBearing(fromDegrees + shortestHeadingDelta(fromDegrees, toDegrees) * progress);
+}
+
+/**
+ * Rotation écran (CSS, horaire depuis le haut) de la flèche du marqueur.
+ *
+ * Le cap est une direction géographique (0° = nord) alors que la carte peut
+ * être pivotée (bearing MapLibre = direction géographique affichée vers le
+ * haut). En navigation « cap en haut », `bearing === heading` : la flèche
+ * doit rester pointée vers le haut (0°), pas être tournée une seconde fois du
+ * cap absolu. Quand l'utilisateur fait pivoter la carte, la flèche reste
+ * alignée sur la direction réelle : `heading - bearing`.
+ */
+export function resolveMarkerRotation(
+  headingDegrees: number | null | undefined,
+  mapBearingDegrees: number | null | undefined,
+): number {
+  if (typeof headingDegrees !== 'number' || !Number.isFinite(headingDegrees)) {
+    return 0;
+  }
+  const mapBearing =
+    typeof mapBearingDegrees === 'number' && Number.isFinite(mapBearingDegrees)
+      ? mapBearingDegrees
+      : 0;
+  return normalizeBearing(headingDegrees - mapBearing);
+}
+
+/**
+ * Padding caméra MapLibre pour la navigation.
+ *
+ * MapLibre place le centre demandé au milieu de la zone restante après padding
+ * (`y = top + (hauteur - top - bottom) / 2`). On choisit donc un padding haut
+ * supérieur au padding bas pour projeter le marqueur utilisateur dans la partie
+ * basse de l'écran (ratio ~0,68) : la majorité de la carte montre la route à
+ * venir. Le padding bas réserve la zone du HUD compact sans jamais faire
+ * disparaître le marqueur ni réduire la zone utile sous un minimum lisible.
+ */
+export function computeNavigationCameraPadding(
+  options: NavigationCameraPaddingOptions,
+): NavigationCameraPadding {
+  const rawHeight = options.viewportHeight;
+  const height = Number.isFinite(rawHeight) && rawHeight > 0 ? rawHeight : 640;
+  const left = Number.isFinite(options.left) ? Math.max(0, options.left ?? 0) : 28;
+  const right = Number.isFinite(options.right) ? Math.max(0, options.right ?? 0) : 28;
+  const targetRatio = Number.isFinite(options.markerScreenRatio)
+    ? clamp(options.markerScreenRatio ?? NAVIGATION_MARKER_SCREEN_RATIO, 0.5, 0.85)
+    : NAVIGATION_MARKER_SCREEN_RATIO;
+  const topInset = Number.isFinite(options.topInset) ? Math.max(0, options.topInset ?? 0) : 0;
+  const requestedBottom = Number.isFinite(options.bottomInset)
+    ? Math.max(0, options.bottomInset ?? 0)
+    : 0;
+  const minVisibleHeight = Math.min(180, height * 0.22);
+  // Le HUD bas ne doit pas absorber toute la hauteur visible : on borne sa
+  // réserve pour garder au moins la zone utile minimale sous les overlays.
+  const maxBottom = Math.max(0, height - minVisibleHeight - Math.min(topInset, height * 0.25) - 16);
+  const bottom = Math.min(requestedBottom, maxBottom);
+  const maxTop = Math.max(0, height - bottom - minVisibleHeight);
+  const minTop = Math.min(topInset, maxTop);
+  const desiredTop = bottom + (2 * targetRatio - 1) * height;
+  const top = clamp(desiredTop, minTop, maxTop);
+  return {
+    top: Math.round(top),
+    right: Math.round(right),
+    bottom: Math.round(bottom),
+    left: Math.round(left),
+  };
 }
 
 export function interpolateCoords(from: MapCoords, to: MapCoords, t: number): MapCoords {

@@ -9,6 +9,7 @@ import {
   Gauge,
   LocateFixed,
   Navigation,
+  Play,
   RotateCcw,
   Ship,
   Signpost,
@@ -50,6 +51,7 @@ const emit = defineEmits<{
   (e: 'select-origin', mode: RouteOriginMode): void;
   (e: 'select-route', routeId: string): void;
   (e: 'start-navigation'): void;
+  (e: 'simulate-navigation'): void;
   (e: 'retry'): void;
 }>();
 
@@ -277,14 +279,24 @@ function routeTitle(index: number): string {
           </span>
         </button>
       </div>
-      <button
-        type="button"
-        class="btn btn-primary route-start-btn"
-        @click="emit('start-navigation')"
-      >
-        <Navigation :size="16" aria-hidden="true" />
-        <span>{{ fr.routing.startNavigation }}</span>
-      </button>
+      <div class="route-actions">
+        <button
+          type="button"
+          class="btn btn-primary route-start-btn"
+          @click="emit('start-navigation')"
+        >
+          <Navigation :size="16" aria-hidden="true" />
+          <span>{{ fr.routing.startNavigation }}</span>
+        </button>
+        <button
+          type="button"
+          class="btn btn-secondary route-simulate-btn"
+          @click="emit('simulate-navigation')"
+        >
+          <Play :size="15" aria-hidden="true" />
+          <span>{{ fr.routing.simulateNavigation }}</span>
+        </button>
+      </div>
     </template>
   </section>
 </template>
@@ -477,7 +489,13 @@ function routeTitle(index: number): string {
   gap: 6px;
 }
 
-.route-start-btn {
+.route-actions {
+  display: grid;
+  gap: 6px;
+}
+
+.route-start-btn,
+.route-simulate-btn {
   width: 100%;
 }
 

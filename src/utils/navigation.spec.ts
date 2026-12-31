@@ -19,6 +19,7 @@ import {
   normalizeBearing,
   projectOnRoute,
   resolveNavigationSteps,
+  resolveNavigationHeading,
   sanitizeGpsAccuracyMeters,
   sanitizeGpsSpeedMetersPerSecond,
   selectVoiceAnnouncement,
@@ -476,5 +477,40 @@ describe('annonces vocales', () => {
     expect(
       selectVoiceAnnouncement(nav({ arrived: true, nextStep: null }), state).announcement,
     ).toBeNull();
+  });
+});
+
+describe('résolution du cap de navigation', () => {
+  const A: MapCoords = { lat: 45.76, lon: 4.83 };
+  const B: MapCoords = { lat: 45.765, lon: 4.83 }; // ~556 m au nord de A
+
+  it('utilise le cap GPS quand il est fini et ≥ 0', () => {
+    expect(resolveNavigationHeading(35, null, A, null)).toBe(35);
+    expect(resolveNavigationHeading(0, null, A, null)).toBe(0);
+    expect(resolveNavigationHeading(359, null, A, 10)).toBe(359);
+  });
+
+  it('rejette un cap GPS invalide ou négatif et conserve le dernier connu', () => {
+    expect(resolveNavigationHeading(null, null, A, 10)).toBe(10);
+    expect(resolveNavigationHeading(-1, null, A, 10)).toBe(10);
+    expect(resolveNavigationHeading(Number.NaN, null, A, 10)).toBe(10);
+    expect(resolveNavigationHeading(undefined, null, A, 10)).toBe(10);
+  });
+
+  it('dérive le cap du mouvement quand le GPS n’en fournit pas et que le déplacement est significatif', () => {
+    // A → B est vers le nord (cap ≈ 0°).
+    expect(resolveNavigationHeading(null, A, B, 10)).toBeCloseTo(0, 1);
+    // B → A est vers le sud (cap ≈ 180°).
+    expect(resolveNavigationHeading(null, B, A, 10)).toBeCloseTo(180, 1);
+  });
+
+  it('conserve le dernier cap connu quand le déplacement est insuffisant', () => {
+    expect(resolveNavigationHeading(null, A, A, 42)).toBe(42);
+    expect(resolveNavigationHeading(null, null, A, 42)).toBe(42);
+  });
+
+  it('ne réinitialise jamais le cap à 0°', () => {
+    expect(resolveNavigationHeading(null, A, A, null)).toBeNull();
+    expect(resolveNavigationHeading(null, null, A, null)).toBeNull();
   });
 });

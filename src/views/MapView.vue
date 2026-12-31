@@ -137,9 +137,11 @@ let navInstructionObserver: ResizeObserver | null = null;
 let navPanelObserver: ResizeObserver | null = null;
 const bearing = ref(mapState.viewport.value.bearing);
 
+// Marge basse plafonnée pour que l'ouverture du speed-dial de détails ne
+// modifie pas le cadrage de la carte (le HUD compact reste la référence).
 const navigationPadding = computed(() => ({
   top: Math.round(navInstructionHeight.value + 20),
-  bottom: Math.round(navPanelHeight.value + 20),
+  bottom: Math.round(Math.min(navPanelHeight.value, 132) + 20),
   left: 28,
   right: 28,
 }));
@@ -332,6 +334,15 @@ function handleStartNavigation() {
   navigation.start({ route, destination });
 }
 
+function handleSimulateNavigation() {
+  const route = routePlanner.selectedRoute.value ?? routePlanner.routes.value[0] ?? null;
+  const destination = routePlanner.destination.value;
+  if (!route || !destination) return;
+  search.closeDropdown();
+  navigationFollowing.value = true;
+  navigation.startSimulation({ route, destination });
+}
+
 function handleStopNavigation() {
   navigationFollowing.value = true;
   navigation.stop();
@@ -390,6 +401,7 @@ onBeforeUnmount(() => {
     <IonContent :scroll-y="false">
       <div
         class="map-stage"
+        :class="{ 'map-stage--navigating': navigationActive }"
         :style="{
           '--place-sheet-h': `${placeSheetHeight}px`,
           '--nav-panel-h': `${navPanelHeight}px`,
@@ -605,6 +617,7 @@ onBeforeUnmount(() => {
               @select-origin="handleSelectRouteOrigin"
               @select-route="handleSelectRoute"
               @start-navigation="handleStartNavigation"
+              @simulate-navigation="handleSimulateNavigation"
               @retry="routePlanner.retry"
             />
             <PlaceSummarySheet
@@ -616,7 +629,7 @@ onBeforeUnmount(() => {
           </div>
         </Transition>
 
-        <!-- Guidage GPS actif : instruction en haut, tableau de bord en bas -->
+        <!-- Guidage GPS actif : instruction en haut, HUD compact et speed-dial en bas -->
         <div
           v-if="navigationActive"
           ref="navInstructionAnchorEl"
@@ -667,8 +680,11 @@ onBeforeUnmount(() => {
             :notice="navigation.notice.value"
             :reroute-error="navigation.rerouteError.value"
             :offline="!mapState.networkOnline.value"
+            :simulation="navigation.simulationActive.value"
+            :simulation-time-scale="navigation.simulationTimeScale.value"
             @stop="handleStopNavigation"
             @retry-gps="navigation.retryGps"
+            @set-simulation-time-scale="navigation.setSimulationTimeScale"
           />
         </div>
       </div>
@@ -888,18 +904,31 @@ onBeforeUnmount(() => {
 }
 
 .nav-panel-anchor {
-  left: 50%;
-  bottom: 16px;
-  transform: translateX(-50%);
-  width: min(680px, calc(100% - 24px));
+  left: 12px;
+  right: 12px;
+  bottom: 32px;
+  width: auto;
   z-index: 45;
 }
 
 .nav-recenter-anchor {
   right: 16px;
-  bottom: calc(var(--nav-panel-h, 0px) + 26px);
+  bottom: calc(var(--nav-panel-h, 0px) + 44px);
   z-index: 46;
   transition: bottom 0.18s ease;
+}
+
+/* En navigation, l'échelle et l'attribution MapLibre laissent la place aux
+   cadrans ronds vitesse/limitation (bas gauche) et au HUD (bas droite). */
+.map-stage--navigating :deep(.maplibregl-ctrl-bottom-left) {
+  left: 12px;
+  bottom: calc(var(--nav-panel-h, 0px) + 44px);
+  transition: bottom 0.18s ease;
+}
+
+.map-stage--navigating :deep(.maplibregl-ctrl-bottom-right) {
+  right: 2px;
+  bottom: 0;
 }
 
 .nav-recenter-btn {
@@ -1018,14 +1047,19 @@ onBeforeUnmount(() => {
   .nav-panel-anchor {
     left: 10px;
     right: 10px;
-    bottom: 10px;
+    bottom: 30px;
     width: auto;
     transform: none;
   }
 
   .nav-recenter-anchor {
     right: 10px;
-    bottom: calc(var(--nav-panel-h, 0px) + 20px);
+    bottom: calc(var(--nav-panel-h, 0px) + 40px);
+  }
+
+  .map-stage--navigating :deep(.maplibregl-ctrl-bottom-left) {
+    left: 10px;
+    bottom: calc(var(--nav-panel-h, 0px) + 42px);
   }
 }
 </style>

@@ -15,6 +15,7 @@ export const VOICE_FAR_THRESHOLD_METERS = 500;
 export const VOICE_NEAR_THRESHOLD_METERS = 200;
 export const VOICE_NOW_THRESHOLD_METERS = 50;
 export const MAX_GPS_ACCURACY_METERS = 150;
+export const MIN_MOVEMENT_FOR_HEADING_METERS = 2;
 // ~1800 km/h : accepte les vitesses extrêmes simulées (1000 km/h ≈ 278 m/s)
 // tout en rejetant les sauts GPS aberrants (téléportations, glitchs).
 export const MAX_PLAUSIBLE_GPS_SPEED_METERS_PER_SECOND = 500;
@@ -238,6 +239,49 @@ export function bearingDegrees(a: MapCoords, b: MapCoords): number {
   const x =
     Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
   return normalizeBearing((Math.atan2(y, x) * 180) / Math.PI);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * Normalise le cap fourni par un relevé GPS.
+ * Retourne null quand le cap est absent, non fini ou négatif (inutilisable).
+ */
+export function normalizeSampleHeading(raw: number | null | undefined): number | null {
+  if (!isFiniteNumber(raw) || raw < 0) return null;
+  return normalizeBearing(raw);
+}
+
+/**
+ * Résout le cap de navigation à afficher.
+ *
+ * Ordre de priorité :
+ * 1. Cap GPS s'il est fini et ≥ 0 (référence de l'appareil).
+ * 2. Cap dérivé du mouvement réel (position précédente → nouvelle) si le
+ *    déplacement est significatif (≥ minMovementMeters).
+ * 3. Dernier cap connu, conservé tel quel : jamais de réinitialisation à 0°
+ *    intempestive lors d'un tournant ou d'un relevé sans cap.
+ */
+export function resolveNavigationHeading(
+  sampleHeading: number | null | undefined,
+  previous: MapCoords | null,
+  nextPosition: MapCoords,
+  lastKnownHeading: number | null,
+  minMovementMeters: number = MIN_MOVEMENT_FOR_HEADING_METERS,
+): number | null {
+  const gpsHeading = normalizeSampleHeading(sampleHeading);
+  if (gpsHeading !== null) return gpsHeading;
+
+  if (
+    previous &&
+    haversineDistanceMeters(previous, nextPosition) >= minMovementMeters
+  ) {
+    return bearingDegrees(previous, nextPosition);
+  }
+
+  return lastKnownHeading;
 }
 
 export function computeCumulativeDistances(geometry: readonly MapCoords[]): number[] {

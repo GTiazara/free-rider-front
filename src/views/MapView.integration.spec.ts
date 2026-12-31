@@ -554,6 +554,8 @@ describe('MapView (intégration)', () => {
     expect(wrapper.find('.nav-panel-anchor').exists()).toBe(true);
     expect(wrapper.find('.nav-panel').text()).toContain('Lyon');
     expect(wrapper.find('.nav-panel').text()).toContain(fr.navigation.destinationLabel);
+    expect(wrapper.find('.nav-dial-toggle').attributes('aria-expanded')).toBe('false');
+    expect(wrapper.find('.nav-dial-panel').isVisible()).toBe(false);
     expect(mockVoiceSpeak).toHaveBeenCalledWith(fr.navigation.fallbackVerbalInstruction, {
       interrupt: true,
     });
@@ -564,7 +566,10 @@ describe('MapView (intégration)', () => {
 
     expect(mapStub.props('navigationPosition')).toEqual({ lat: 45.78, lon: 4.84 });
     expect(mapStub.props('navigationHeading')).toBe(90);
-    expect(wrapper.find('.nav-speed').text()).toBe('36 km/h');
+    expect(wrapper.find('.nav-panel-anchor .nav-speed-cluster .nav-speed').text()).toBe(
+      '36 km/h',
+    );
+    expect(wrapper.find('.nav-summary .nav-speed').exists()).toBe(false);
     expect(wrapper.find('.nav-arrived').exists()).toBe(false);
 
     await wrapper.find('.nav-voice-btn').trigger('click');
@@ -611,6 +616,10 @@ describe('MapView (intégration)', () => {
     mapStub.vm.$emit('navigationFollowChange', false);
     await flushPromises();
     expect(wrapper.find('.nav-recenter-btn').exists()).toBe(true);
+    await wrapper.find('.nav-dial-toggle').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.nav-dial-panel').isVisible()).toBe(true);
+    expect(wrapper.find('.nav-stop-btn').isVisible()).toBe(true);
     await wrapper.find('.nav-stop-btn').trigger('click');
     await flushPromises();
     expect(wrapper.find('.nav-recenter-btn').exists()).toBe(false);
@@ -754,9 +763,13 @@ describe('MapView (intégration)', () => {
       timestamp: base,
     });
     await flushPromises();
-    expect(wrapper.find('.nav-speed-limit').text()).toContain(
+    const cluster = wrapper.find('.nav-panel-anchor .nav-speed-cluster');
+    expect(cluster.exists()).toBe(true);
+    expect(cluster.find('.nav-speed').text()).toBe('36 km/h');
+    expect(cluster.find('.nav-speed-limit').text()).toContain(
       `${fr.navigation.speedLimitShort} 50 ${fr.navigation.speedUnit}`,
     );
+    expect(wrapper.find('.nav-summary .nav-speed-limit').exists()).toBe(false);
     expect(wrapper.find('.nav-speed-limit').classes()).not.toContain('nav-speed-limit--exceeded');
     expect(wrapper.find('.nav-overspeed').exists()).toBe(false);
 
@@ -817,6 +830,52 @@ describe('MapView (intégration)', () => {
     await flushPromises();
     expect(wrapper.find('.nav-gps-stale').exists()).toBe(false);
     expect(wrapper.find('.nav-speed').text()).toBe('36 km/h');
+    wrapper.unmount();
+  });
+
+  it('simule la navigation en temps réel et relaie le changement de vitesse ×1…×10', async () => {
+    mockSearch.mockResolvedValue([lyon]);
+    mockCalculateRoute.mockResolvedValue([limitedRoute, alternateRoute]);
+    const wrapper = mountMapView();
+
+    await selectLyon(wrapper);
+    await wrapper.find('.place-sheet .btn-primary').trigger('click');
+    await flushPromises();
+    await wrapper.find('.route-origin-btn').trigger('click');
+    await flushPromises();
+    const simulateButton = wrapper.find('.route-simulate-btn');
+    expect(simulateButton.exists()).toBe(true);
+    await simulateButton.trigger('click');
+    await flushPromises();
+
+    expect(mockWatchPosition).not.toHaveBeenCalled();
+    expect(mockWakeAcquire).toHaveBeenCalledTimes(1);
+    const notice = wrapper.find('.nav-simulation');
+    expect(notice.exists()).toBe(true);
+    expect(notice.text()).toContain(fr.navigation.simulation.active);
+    const select = wrapper.find('.nav-simulation-scale');
+    expect(select.exists()).toBe(true);
+    expect((select.element as HTMLSelectElement).value).toBe('1');
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await flushPromises();
+    const readSpeed = () => {
+      const match = /(\d+)\s*km\/h/.exec(wrapper.find('.nav-speed').text());
+      return match ? Number(match[1]) : 0;
+    };
+    // ×1 : après 1 s réelle, la voiture accélère depuis l'arrêt (~9 km/h).
+    expect(readSpeed()).toBeGreaterThan(0);
+    expect(readSpeed()).toBeLessThanOrEqual(15);
+
+    // Passage en ×10 : la vitesse simulée atteint rapidement la limitation (50 km/h).
+    await select.setValue('10');
+    await flushPromises();
+    expect((wrapper.find('.nav-simulation-scale').element as HTMLSelectElement).value).toBe('10');
+    await vi.advanceTimersByTimeAsync(400);
+    await flushPromises();
+    expect(readSpeed()).toBeGreaterThan(30);
+    expect(readSpeed()).toBeLessThanOrEqual(50);
+
     wrapper.unmount();
   });
 

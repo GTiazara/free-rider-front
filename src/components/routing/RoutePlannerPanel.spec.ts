@@ -189,6 +189,30 @@ describe('RoutePlannerPanel', () => {
     expect(wrapper.emitted('start-navigation')).toHaveLength(1);
   });
 
+  it('affiche le bouton Simuler la navigation avec les itinéraires et émet simulate-navigation', async () => {
+    for (const status of ['idle', 'loading', 'empty', 'error'] as const) {
+      const wrapper = mountPanel({ status });
+      expect(wrapper.find('.route-simulate-btn').exists()).toBe(false);
+    }
+    const emptySuccess = mountPanel({ status: 'success', routes: [] });
+    expect(emptySuccess.find('.route-simulate-btn').exists()).toBe(false);
+
+    const wrapper = mountPanel({
+      status: 'success',
+      routes: [primaryRoute, alternateRoute],
+      selectedRouteId: 'primary',
+    });
+    const simulateButton = wrapper.find('.route-simulate-btn');
+    expect(simulateButton.exists()).toBe(true);
+    expect(simulateButton.text()).toContain(fr.routing.simulateNavigation);
+    expect(simulateButton.classes()).toContain('btn-secondary');
+    expect(wrapper.find('.route-actions').findAll('button')).toHaveLength(2);
+
+    await simulateButton.trigger('click');
+    expect(wrapper.emitted('simulate-navigation')).toHaveLength(1);
+    expect(wrapper.emitted('start-navigation')).toBeUndefined();
+  });
+
   it('affiche l’état de chargement', () => {
     const wrapper = mountPanel({ status: 'loading' });
 

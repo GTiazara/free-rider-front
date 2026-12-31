@@ -28,13 +28,16 @@ function rectsOverlap(a: Rect, b: Rect, tolerance = 2): boolean {
   );
 }
 
-async function assertInsideViewport(page: Page, locator: Locator, label: string) {
+function assertRectInsideViewport(page: Page, rect: Rect, label: string) {
   const vp = page.viewportSize()!;
-  const rect = await getRect(locator);
   expect(rect.x, `${label} x >= 0`).toBeGreaterThanOrEqual(-1);
   expect(rect.y, `${label} y >= 0`).toBeGreaterThanOrEqual(-1);
   expect(rect.right, `${label} right <= viewport`).toBeLessThanOrEqual(vp.width + 1);
   expect(rect.bottom, `${label} bottom <= viewport`).toBeLessThanOrEqual(vp.height + 1);
+}
+
+async function assertInsideViewport(page: Page, locator: Locator, label: string) {
+  assertRectInsideViewport(page, await getRect(locator), label);
 }
 
 async function mockEmptyGeocoding(page: Page) {
@@ -458,7 +461,193 @@ async function emitGeoError(page: Page, code = 1, message = 'User denied Geoloca
   );
 }
 
-async function assertNavigationLayout(page: Page) {
+const NAVIGATION_MARKER_RATIO = 0.68;
+
+function angularDistance(a: number, b: number): number {
+  return Math.abs((((a - b) % 360) + 540) % 360 - 180);
+}
+
+async function readNavigationArrow(page: Page) {
+  return page.evaluate(() => {
+    const arrow = document.querySelector<HTMLElement>(
+      '.fr-user-marker--navigating .fr-user-marker-arrow',
+    );
+    const marker = arrow?.closest<HTMLElement>('.fr-user-marker');
+    const match = /rotate\(([^)]+)deg\)/.exec(arrow?.style.transform ?? '');
+    const wrap = (value: number) => ((value % 360) + 360) % 360;
+    const heading = Number(marker?.dataset.heading);
+    const mapBearing = Number(marker?.dataset.mapBearing);
+    const angle = match ? Number(match[1]) : Number.NaN;
+    return {
+      angle: wrap(angle),
+      heading,
+      mapBearing,
+      relative: wrap(heading - mapBearing),
+      arrowRotation: Number(marker?.dataset.arrowRotation),
+    };
+  });
+}
+
+async function expectNavigationHeadingUp(page: Page, expectedHeading: number, tolerance = 2) {
+  await expect
+    .poll(
+      async () => {
+        const arrow = await readNavigationArrow(page);
+        return Math.max(
+          angularDistance(arrow.heading, expectedHeading),
+          angularDistance(arrow.mapBearing, expectedHeading),
+          angularDistance(arrow.angle, 0),
+          angularDistance(arrow.relative, 0),
+        );
+      },
+      { timeout: 10_000 },
+    )
+    .toBeLessThan(tolerance);
+}
+
+async function openNavigationDial(page: Page) {
+  const toggle = page.locator('.nav-dial-toggle');
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-controls', 'nav-dial-details');
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+    await toggle.click();
+  }
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('.nav-dial-panel')).toBeVisible();
+}
+
+async function stopNavigationFromDial(page: Page) {
+  await openNavigationDial(page);
+  const stopButton = page.locator('.nav-stop-btn');
+  await expect(stopButton).toBeVisible();
+  await stopButton.click();
+}
+
+async function navigationMarkerMetrics(page: Page) {
+  const stage = await getRect(page.locator('.map-stage'));
+  const marker = await getRect(page.locator('.fr-user-marker--navigating'));
+  const centerX = marker.x + marker.width / 2;
+  const centerY = marker.y + marker.height / 2;
+  return {
+    stage,
+    marker,
+    centerX,
+    centerY,
+    ratioY: (centerY - stage.y) / stage.height,
+    horizontalOffset: Math.abs(centerX - (stage.x + stage.width / 2)),
+  };
+}
+
+interface RoundShape {
+  width: number;
+  height: number;
+  radius: string;
+}
+
+function expectRoundShape(shape: RoundShape | null, label: string) {
+  expect(shape, `${label} présent`).not.toBeNull();
+  expect(shape!.width, `${label} largeur = hauteur`).toBeCloseTo(shape!.height, 0);
+  const radius = shape!.radius.trim();
+  const radiusPx = Number.parseFloat(radius);
+  const isRound =
+    radius === '50%' ||
+    (Number.isFinite(radiusPx) && radiusPx >= Math.min(shape!.width, shape!.height) / 2 - 0.5);
+  expect(isRound, `${label} rond (border-radius ${radius})`).toBe(true);
+}
+
+async function assertSpeedClusterLayout(
+  page: Page,
+  cardRect: Rect,
+  summaryRect: Rect,
+  tabBarRect: Rect,
+) {
+  const cluster = page.locator('.nav-speed-cluster');
+  await expect(cluster).toBeVisible();
+  await assertInsideViewport(page, cluster, 'Cadrans vitesse et limitation');
+  const clusterRect = await getRect(cluster);
+  const stageRect = await getRect(page.locator('.map-stage'));
+
+  // Les deux cadrans ronds sont regroupés en bas à gauche de la carte.
+  expect(clusterRect.x - stageRect.x, 'cadrans collés au bord gauche').toBeLessThanOrEqual(24);
+  expect(
+    clusterRect.right,
+    'cadrans dans la moitié gauche de la carte',
+  ).toBeLessThanOrEqual(stageRect.x + stageRect.width / 2);
+  expect(stageRect.bottom - clusterRect.bottom, 'cadrans proches du bas').toBeLessThanOrEqual(48);
+  expect(stageRect.bottom - clusterRect.bottom, 'cadrans dans la carte').toBeGreaterThanOrEqual(0);
+  expect(rectsOverlap(clusterRect, cardRect), 'cadrans et instruction séparés').toBe(false);
+  expect(rectsOverlap(clusterRect, tabBarRect), 'cadrans et barre d’onglets séparés').toBe(false);
+  expect(rectsOverlap(clusterRect, summaryRect), 'cadrans et HUD compact séparés').toBe(false);
+
+  const shapes = await page.evaluate(() => {
+    const read = (selector: string, pseudo?: string) => {
+      const el = document.querySelector<HTMLElement>(selector);
+      if (!el) return null;
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el, pseudo);
+      return {
+        width: rect.width,
+        height: rect.height,
+        radius: style.borderTopLeftRadius,
+        background: style.backgroundImage,
+      };
+    };
+    return {
+      speed: read('.nav-speed'),
+      speedRing: read('.nav-speed', '::before'),
+      limit: read('.nav-speed-limit'),
+    };
+  });
+
+  expectRoundShape(shapes.speed, 'cadran de vitesse');
+  expect(shapes.speed!.width, 'cadran de vitesse lisible').toBeGreaterThanOrEqual(64);
+  expect(shapes.speed!.background, 'cadran de vitesse moderne').toContain('gradient');
+  expect(shapes.speedRing?.background, 'anneau de progression du cadran').toContain(
+    'conic-gradient',
+  );
+  const hasLimit = (await page.locator('.nav-speed-limit').count()) > 0;
+  if (hasLimit) {
+    expectRoundShape(shapes.limit, 'cadran de limitation');
+    expect(shapes.limit!.width, 'cadran de limitation lisible').toBeGreaterThanOrEqual(48);
+  } else {
+    expect(shapes.limit, 'aucun cadran de limitation sans limitation connue').toBeNull();
+  }
+
+  // Les contrôles MapLibre (échelle, attribution) restent visibles et ne
+  // chevauchent ni les cadrans, ni le HUD, ni les notices.
+  const scale = page.locator('.maplibregl-ctrl-scale');
+  await expect(scale).toBeVisible();
+  const scaleRect = await getRect(scale);
+  expect(rectsOverlap(scaleRect, clusterRect), 'échelle et cadrans séparés').toBe(false);
+  expect(rectsOverlap(scaleRect, summaryRect), 'échelle et HUD compact séparés').toBe(false);
+
+  const attribution = page.locator('.maplibregl-ctrl-attrib');
+  await expect(attribution).toBeVisible();
+  const attributionRect = await getRect(attribution);
+  expect(rectsOverlap(attributionRect, clusterRect), 'attribution et cadrans séparés').toBe(false);
+  expect(
+    rectsOverlap(attributionRect, summaryRect),
+    'attribution et HUD compact séparés',
+  ).toBe(false);
+  expect(
+    rectsOverlap(attributionRect, tabBarRect),
+    'attribution et tab bar séparées',
+  ).toBe(false);
+
+  const notices = page.locator('.nav-notices');
+  if (await notices.isVisible().catch(() => false)) {
+    const noticeRect = await getRect(notices);
+    expect(rectsOverlap(scaleRect, noticeRect), 'échelle et notices séparées').toBe(false);
+    expect(
+      rectsOverlap(attributionRect, noticeRect),
+      'attribution et notices séparées',
+    ).toBe(false);
+  }
+
+  return { clusterRect, stageRect };
+}
+
+async function assertNavigationLayout(page: Page, options: { dialOpen?: boolean } = {}) {
   const instructionCard = page.locator('.nav-card');
   const panel = page.locator('.nav-panel');
   const tabBar = page.locator('ion-tab-bar');
@@ -473,6 +662,64 @@ async function assertNavigationLayout(page: Page) {
   const tabBarRect = await getRect(tabBar);
   expect(rectsOverlap(cardRect, panelRect), 'instruction et panneau ne se chevauchent pas').toBe(false);
   expect(rectsOverlap(panelRect, tabBarRect), 'panneau et tab bar ne se chevauchent pas').toBe(false);
+
+  const arrived = page.locator('.nav-arrived');
+  const summary = page.locator('.nav-summary');
+  await expect
+    .poll(async () => (await arrived.count()) > 0 || (await summary.count()) > 0)
+    .toBe(true);
+  // En simulation, l'arrivée peut survenir pendant les vérifications : le HUD
+  // compact est alors remplacé par le bandeau d'arrivée.
+  const summaryBox = (await arrived.count()) === 0 ? await summary.boundingBox() : null;
+  if (!summaryBox) {
+    await expect(arrived).toBeVisible();
+    await assertInsideViewport(page, arrived, 'Bandeau d’arrivée');
+    expect(rectsOverlap(cardRect, await getRect(arrived)), 'arrivée et instruction séparées').toBe(false);
+    await expect(page.locator('.nav-speed-cluster')).toHaveCount(0);
+  } else {
+    const summaryRect: Rect = {
+      ...summaryBox,
+      right: summaryBox.x + summaryBox.width,
+      bottom: summaryBox.y + summaryBox.height,
+    };
+    assertRectInsideViewport(page, summaryRect, 'HUD compact de navigation');
+    expect(summaryRect.height, 'HUD bas compact').toBeLessThanOrEqual(76);
+    expect(
+      rectsOverlap(cardRect, summaryRect),
+      'instruction et HUD compact ne se chevauchent pas',
+    ).toBe(false);
+    expect(
+      rectsOverlap(summaryRect, tabBarRect),
+      'HUD compact et tab bar ne se chevauchent pas',
+    ).toBe(false);
+
+    const { clusterRect } = await assertSpeedClusterLayout(
+      page,
+      cardRect,
+      summaryRect,
+      tabBarRect,
+    );
+
+    const dial = page.locator('.nav-dial-panel');
+    if (options.dialOpen) {
+      await expect(dial).toBeVisible();
+      await assertInsideViewport(page, dial, 'Speed-dial de navigation');
+      const dialRect = await getRect(dial);
+      expect(rectsOverlap(cardRect, dialRect), 'speed-dial et instruction séparés').toBe(false);
+      expect(rectsOverlap(dialRect, tabBarRect), 'speed-dial et tab bar séparés').toBe(false);
+      expect(
+        rectsOverlap(dialRect, summaryRect),
+        'speed-dial et HUD compact ne se chevauchent pas',
+      ).toBe(false);
+      expect(
+        rectsOverlap(dialRect, clusterRect),
+        'speed-dial et cadrans vitesse/limitation ne se chevauchent pas',
+      ).toBe(false);
+    } else {
+      await expect(dial).toBeHidden();
+    }
+  }
+
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
@@ -549,7 +796,7 @@ async function assertRouteOverlays(page: Page, testInfo: TestInfo) {
   expect(rectsOverlap(versionRect, dockRect), 'version et dock ne se chevauchent pas').toBe(false);
 }
 
-test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
+test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
   test('ouvre la carte, affiche les 5 onglets et garde les contrôles sans chevauchement', async ({ page }, testInfo) => {
     const pageErrors: string[] = [];
     page.on('pageerror', err => pageErrors.push(err.message));
@@ -577,8 +824,8 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await expect(dock).toBeVisible();
     await expect(tabBar).toBeVisible();
     await expect(visibleVersion).toBeVisible();
-    await expect(visibleVersion).toContainText('v0.3.0');
-    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.3.0');
+    await expect(visibleVersion).toContainText('v0.3.1');
+    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.3.1');
     await expect(hiddenVersion).toBeHidden();
     await assertInsideViewport(page, visibleVersion, 'Version de l’application');
 
@@ -1280,7 +1527,7 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
     await expect(page.locator('.nav-lanes .nav-lane')).toHaveCount(2);
     await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
-    await expect(page.locator('.fr-user-marker-arrow')).toHaveAttribute('style', /rotate\(30deg\)/);
+    await expectNavigationHeadingUp(page, 30);
 
     await page.waitForTimeout(900);
     await assertNavigationLayout(page);
@@ -1316,7 +1563,7 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
     await expect(page.locator('.nav-lanes .nav-lane')).toHaveCount(2);
     await expect(page.locator('.nav-speed')).toContainText('45 km/h');
-    await expect(page.locator('.fr-user-marker-arrow')).toHaveAttribute('style', /rotate\(120deg\)/);
+    await expectNavigationHeadingUp(page, 120);
     await page.waitForTimeout(900);
     await assertNavigationLayout(page);
     await page.screenshot({
@@ -1367,7 +1614,7 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await expect(page.locator('.nav-lanes .nav-lane')).toHaveCount(2);
     await expect(page.locator('.nav-lanes .nav-lane').nth(1)).toHaveClass(/active/);
     await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
-    await expect(page.locator('.fr-user-marker-arrow')).toHaveAttribute('style', /rotate\(10deg\)/);
+    await expectNavigationHeadingUp(page, 10);
     expect((await readGeoMock(page)).speech).toHaveLength(1);
 
     await page.waitForTimeout(900);
@@ -1406,7 +1653,7 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await emitGeo(page, { ...afterTurn, heading: 90, speed: 20 });
     await expect(page.locator('.nav-instruction')).toHaveText('Direction Lyon');
     await expect(page.locator('.nav-lanes')).toHaveCount(0);
-    await expect(page.locator('.fr-user-marker-arrow')).toHaveAttribute('style', /rotate\(90deg\)/);
+    await expectNavigationHeadingUp(page, 90);
     await expect(page.locator('.nav-speed')).toContainText('72 km/h');
 
     // Arrivée : panneau d’arrivée, annonce vocale et libération du suivi GPS
@@ -1435,6 +1682,123 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await expect(page.locator('.map-dock')).toBeVisible();
     await expect(page.locator('.route-planner')).toBeVisible();
     await expect(page.locator('.fr-user-marker--navigating')).toHaveCount(0);
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('affiche un HUD compact, un speed-dial accessible et place le marqueur sous le centre pour anticiper', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    await emitGeo(page, { ...from, heading: 30, speed: 10 });
+    await expect(page.locator('.nav-speed')).toContainText('36 km/h');
+    await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
+    await expect(page.locator('.nav-speed-limit')).toBeVisible();
+    await expect(page.locator('.nav-remaining-duration')).toBeVisible();
+
+    const summary = page.locator('.nav-summary');
+    const toggle = page.locator('.nav-dial-toggle');
+    const dial = page.locator('.nav-dial-panel');
+    await expect(summary).toBeVisible();
+    // Vitesse instantanée et limitation sont affichées dans deux cadrans ronds
+    // dédiés en bas à gauche, en dehors du résumé compact de droite.
+    const cluster = page.locator('.nav-speed-cluster');
+    await expect(cluster).toBeVisible();
+    await expect(cluster).toHaveAttribute('aria-label', 'Vitesse instantanée et limite de vitesse');
+    await expect(cluster.locator('.nav-speed')).toHaveAttribute(
+      'aria-label',
+      'Vitesse instantanée : 36 km/h',
+    );
+    await expect(cluster.locator('.nav-speed-value')).toHaveText('36');
+    await expect(cluster.locator('.nav-speed-unit')).toHaveText('km/h');
+    await expect(cluster.locator('.nav-speed-limit')).toHaveAttribute(
+      'aria-label',
+      'Limite de vitesse : 50 km/h',
+    );
+    await expect(cluster.locator('.nav-speed-limit-sign')).toHaveText('50');
+    await expect(summary.locator('.nav-speed')).toHaveCount(0);
+    await expect(summary.locator('.nav-speed-limit')).toHaveCount(0);
+    await expect(summary.locator('.nav-remaining-duration')).toBeVisible();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(toggle).toHaveAttribute('aria-controls', 'nav-dial-details');
+    await expect(toggle).toHaveAttribute('aria-label', 'Afficher les détails et actions de navigation');
+    await expect(dial).toBeHidden();
+    // Les informations secondaires et l'arrêt ne sont pas affichés dans le HUD compact.
+    await expect(page.locator('.nav-remaining-distance')).toBeHidden();
+    await expect(page.locator('.nav-eta')).toBeHidden();
+    await expect(page.locator('.nav-stop-btn')).toBeHidden();
+    await expect(page.locator('.nav-arrived')).toHaveCount(0);
+
+    await page.waitForTimeout(900);
+    await assertNavigationLayout(page);
+    const summaryRect = await getRect(summary);
+    expect(summaryRect.height, 'HUD bas compact').toBeLessThanOrEqual(72);
+
+    // Le marqueur est sous le centre (≈ 68 % de la hauteur) : la majorité de la
+    // carte montre la route à venir devant le véhicule.
+    const metrics = await navigationMarkerMetrics(page);
+    expect(metrics.ratioY, 'marqueur sous le centre pour anticiper').toBeGreaterThan(0.62);
+    expect(metrics.ratioY, 'marqueur dans la partie basse sans être collé au HUD').toBeLessThan(0.74);
+    expect(
+      metrics.centerY - metrics.stage.y,
+      'marqueur nettement plus bas que le milieu de la carte',
+    ).toBeGreaterThan(metrics.stage.height / 2 + 40);
+    expect(metrics.horizontalOffset, 'marqueur centré horizontalement').toBeLessThan(20);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-hud.png`,
+    });
+
+    // Speed-dial ouvert : détails, destination et arrêt accessibles, sans casser le cadrage.
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(toggle).toHaveAttribute('aria-label', 'Fermer les détails et actions de navigation');
+    await expect(dial).toBeVisible();
+    await expect(dial).toHaveAttribute('aria-label', 'Détails et actions de navigation');
+    await expect(page.locator('.nav-remaining-distance')).toBeVisible();
+    await expect(page.locator('.nav-remaining-distance')).not.toBeEmpty();
+    await expect(page.locator('.nav-eta')).toBeVisible();
+    await expect(page.locator('.nav-eta')).toHaveText(/^\d{2}:\d{2}$/);
+    await expect(dial).toContainText('Destination');
+    await expect(dial).toContainText('Lyon');
+    const stopButton = page.locator('.nav-stop-btn');
+    await expect(stopButton).toBeVisible();
+    await expect(stopButton).toContainText('Arrêter la navigation');
+    await assertNavigationLayout(page, { dialOpen: true });
+    await expect
+      .poll(async () => Math.abs((await navigationMarkerMetrics(page)).ratioY - metrics.ratioY), {
+        timeout: 5_000,
+      })
+      .toBeLessThan(0.03);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-hud-dial.png`,
+    });
+
+    // Fermeture du speed-dial : le HUD compact reste seul visible.
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(dial).toBeHidden();
+    await expect(stopButton).toBeHidden();
+
+    // Arrêt via le speed-dial : retour aux overlays standards.
+    await stopNavigationFromDial(page);
+    await expect(page.locator('.nav-instruction-anchor')).toHaveCount(0);
+    await expect(page.locator('.nav-panel-anchor')).toHaveCount(0);
+    await expect(page.locator('.top-hud')).toBeVisible();
+    await expect(page.locator('.map-dock')).toBeVisible();
     expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
   });
 
@@ -1488,9 +1852,9 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await expect(page.locator('.nav-speed')).toContainText('29 km/h');
     await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
     await expect(page.locator('.nav-lanes .nav-lane')).toHaveCount(2);
-    await expect(page.locator('.fr-user-marker-arrow')).toHaveAttribute('style', /rotate\(45deg\)/);
+    await expectNavigationHeadingUp(page, 45);
 
-    await page.locator('.nav-stop-btn').click();
+    await stopNavigationFromDial(page);
     await expect(page.locator('.nav-instruction-anchor')).toHaveCount(0);
     await expect(page.locator('.top-hud')).toBeVisible();
     geoState = await readGeoMock(page);
@@ -1546,7 +1910,7 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await expect(planner).toBeVisible();
     await planner.locator('.route-start-btn').click();
     await expect.poll(async () => (await readGeoMock(page)).activeWakeLocks).toBe(1);
-    await page.locator('.nav-stop-btn').click();
+    await stopNavigationFromDial(page);
     await expect(page.locator('.nav-instruction-anchor')).toHaveCount(0);
     await expect.poll(async () => (await readGeoMock(page)).activeWakeLocks).toBe(0);
     wakeState = await readGeoMock(page);
@@ -1585,13 +1949,13 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await expect(marker).toBeVisible();
     await expect(page.locator('.nav-recenter-btn')).toHaveCount(0);
 
+    // Le marqueur est volontairement placé sous le centre de la carte (~68 % de
+    // la hauteur) pour laisser davantage de route à venir visible devant.
     const navigationCenter = async () => {
       const stageRect = await getRect(page.locator('.map-stage'));
-      const cardRect = await getRect(page.locator('.nav-card'));
-      const panelRect = await getRect(page.locator('.nav-panel'));
       return {
         x: stageRect.x + stageRect.width / 2,
-        y: cardRect.bottom + (panelRect.y - cardRect.bottom) / 2,
+        y: stageRect.y + stageRect.height * NAVIGATION_MARKER_RATIO,
       };
     };
     const markerOffset = async () => {
@@ -1723,8 +2087,8 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
       path: `e2e/screenshots/${testInfo.project.name}-navigation-reroute-error.png`,
     });
 
-    // Arrêt puis redémarrage depuis le panneau resté ouvert
-    await page.locator('.nav-stop-btn').click();
+    // Arrêt puis redémarrage depuis le HUD resté ouvert
+    await stopNavigationFromDial(page);
     await expect(page.locator('.route-planner')).toBeVisible();
     await expect(page.locator('.route-start-btn')).toBeVisible();
 
@@ -1818,7 +2182,7 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     });
 
     // Arrêt explicite : la navigation persistée est effacée et ne revient plus au rechargement.
-    await page.locator('.nav-stop-btn').click();
+    await stopNavigationFromDial(page);
     await expect(page.locator('.top-hud')).toBeVisible();
     expect(
       await page.evaluate(() => window.localStorage.getItem('logposemap.navigation.v1')),
@@ -1955,20 +2319,26 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await expect(page.locator('.nav-overspeed')).toBeVisible();
     await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
 
-    // Échantillonne l'orientation rendue du marqueur à chaque frame (60 i/s).
+    // Échantillonne à chaque frame (60 i/s) la rotation de la carte et l'angle
+    // écran de la flèche : la carte pivote progressivement de 0° à 90°, tandis
+    // que la flèche doit rester alignée sur le haut de l'écran (cap en haut).
     await page.evaluate(() => {
-      const w = window as unknown as { __navArrowFrames: Array<{ t: number; angle: number }> };
+      const w = window as unknown as {
+        __navArrowFrames: Array<{ t: number; angle: number; bearing: number }>;
+      };
       w.__navArrowFrames = [];
       const start = performance.now();
       const record = () => {
         const arrow = document.querySelector<HTMLElement>(
           '.fr-user-marker--navigating .fr-user-marker-arrow',
         );
-        if (arrow) {
-          const match = /rotate\(([-\d.]+)deg\)/.exec(arrow.style.transform);
+        const marker = arrow?.closest<HTMLElement>('.fr-user-marker');
+        if (arrow && marker) {
+          const match = /rotate\(([^)]+)deg\)/.exec(arrow.style.transform);
           w.__navArrowFrames.push({
             t: performance.now(),
             angle: match ? Number(match[1]) : Number.NaN,
+            bearing: Number(marker.dataset.mapBearing),
           });
         }
         if (performance.now() - start < 950) requestAnimationFrame(record);
@@ -1986,22 +2356,35 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await page.waitForTimeout(1050);
 
     const frames = await page.evaluate(
-      () => (window as unknown as { __navArrowFrames: Array<{ t: number; angle: number }> }).__navArrowFrames,
+      () =>
+        (
+          window as unknown as {
+            __navArrowFrames: Array<{ t: number; angle: number; bearing: number }>;
+          }
+        ).__navArrowFrames,
     );
     expect(frames.length).toBeGreaterThan(10);
-    let maxHeadingStep = 0;
-    let hasIntermediateHeading = false;
-    for (let index = 1; index < frames.length; index += 1) {
-      const delta = ((frames[index].angle - frames[index - 1].angle + 540) % 360) - 180;
-      maxHeadingStep = Math.max(maxHeadingStep, Math.abs(delta));
-      if (frames[index].angle > 15 && frames[index].angle < 75) hasIntermediateHeading = true;
+    let maxBearingStep = 0;
+    let hasIntermediateBearing = false;
+    for (let index = 0; index < frames.length; index += 1) {
+      // La flèche reste pointée vers le haut (alignée sur la route) à chaque frame.
+      const arrowDelta = ((frames[index].angle + 540) % 360) - 180;
+      expect(Math.abs(arrowDelta), 'flèche alignée sur le cap en haut').toBeLessThan(2);
+      if (index > 0) {
+        const delta =
+          ((frames[index].bearing - frames[index - 1].bearing + 540) % 360) - 180;
+        maxBearingStep = Math.max(maxBearingStep, Math.abs(delta));
+      }
+      if (frames[index].bearing > 15 && frames[index].bearing < 75) {
+        hasIntermediateBearing = true;
+      }
     }
-    // Aucun saut 0° → 90° en une frame : rotation progressive sur plusieurs frames
-    // (tolérance de 45° pour absorber une frame plus longue sous charge Playwright).
-    expect(maxHeadingStep).toBeLessThan(45);
-    expect(hasIntermediateHeading).toBe(true);
-    expect(frames[frames.length - 1].angle).toBeGreaterThan(89);
-    expect(frames[frames.length - 1].angle).toBeLessThanOrEqual(90.001);
+    // Aucun saut 0° → 90° de la caméra en une frame (tolérance de 45° pour
+    // absorber une frame plus longue sous charge Playwright).
+    expect(maxBearingStep).toBeLessThan(45);
+    expect(hasIntermediateBearing).toBe(true);
+    expect(frames[frames.length - 1].bearing).toBeGreaterThan(89);
+    expect(frames[frames.length - 1].bearing).toBeLessThanOrEqual(90.01);
 
     await page.screenshot({
       path: `e2e/screenshots/${testInfo.project.name}-navigation-highspeed.png`,
@@ -2025,6 +2408,226 @@ test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
     await expect(page.locator('.nav-speed-limit')).toHaveCount(0);
     const arrivedGeo = await readGeoMock(page);
     expect(arrivedGeo.activeWatchers).toBe(0);
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('garde la direction et le centre de la vue après un tournant, flèche alignée sur le cap', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    await installNavigationMocks(page);
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await planner.locator('.route-origin-btn').click();
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const readArrow = () =>
+      page.evaluate(() => {
+        const arrow = document.querySelector<HTMLElement>(
+          '.fr-user-marker--navigating .fr-user-marker-arrow',
+        );
+        const marker = arrow?.closest<HTMLElement>('.fr-user-marker');
+        const match = /rotate\(([^)]+)deg\)/.exec(arrow?.style.transform ?? '');
+        const wrap = (value: number) => ((value % 360) + 360) % 360;
+        const heading = Number(marker?.dataset.heading);
+        const mapBearing = Number(marker?.dataset.mapBearing);
+        const angle = match ? Number(match[1]) : Number.NaN;
+        return {
+          angle: wrap(angle),
+          heading,
+          mapBearing,
+          relative: wrap(heading - mapBearing),
+        };
+      });
+
+    // Premier relevé : cap nord (0°). On laisse le lissage se terminer.
+    await emitGeo(page, {
+      ...from,
+      heading: 0,
+      speed: 12.5,
+      timestamp: Date.now(),
+    });
+    await expect(page.locator('.nav-speed')).toContainText('45 km/h');
+    await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
+    await page.waitForTimeout(1500);
+
+    const arrow0 = await readArrow();
+    // Carte orientée cap en haut (0°) : la flèche pointe vers le haut.
+    expect(arrow0.heading).toBeLessThan(10);
+    expect(arrow0.mapBearing).toBeLessThan(10);
+    expect(arrow0.angle < 10 || arrow0.angle > 350).toBe(true);
+
+    // Second relevé : virage à 180° avec déplacement vers l'ouest.
+    const back = { lat: from.lat, lon: from.lon - 0.0003 };
+    await emitGeo(page, {
+      ...back,
+      heading: 180,
+      speed: 12.5,
+      timestamp: Date.now() + 2000,
+    });
+    await page.waitForTimeout(2000);
+
+    const arrow1 = await readArrow();
+    // La caméra a pivoté à ~180° (sud en haut) et la flèche reste alignée sur
+    // le haut de l'écran : elle indique bien la direction de déplacement.
+    expect(arrow1.heading).toBeGreaterThan(170);
+    expect(arrow1.heading).toBeLessThan(190);
+    expect(arrow1.mapBearing).toBeGreaterThan(170);
+    expect(arrow1.mapBearing).toBeLessThan(190);
+    expect(arrow1.angle < 10 || arrow1.angle > 350).toBe(true);
+    expect(arrow1.relative < 5 || arrow1.relative > 355).toBe(true);
+
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-heading.png`,
+    });
+
+    // Rotation manuelle de la carte : le suivi est suspendu, mais la flèche
+    // reste orientée dans la direction réelle du déplacement (heading − bearing).
+    const stage = await getRect(page.locator('.map-stage'));
+    const rotateX = stage.x + stage.width * 0.25;
+    const rotateY = stage.y + stage.height * 0.5;
+    await page.mouse.move(rotateX, rotateY);
+    await page.mouse.down({ button: 'right' });
+    await page.mouse.move(rotateX + 160, rotateY + 10, { steps: 14 });
+    await page.mouse.up({ button: 'right' });
+    await expect(page.locator('.nav-recenter-btn')).toBeVisible();
+    await page.waitForTimeout(500);
+    const rotated = await readArrow();
+    const angleClose = (actual: number, expected: number) => {
+      const delta = ((actual - expected + 540) % 360) - 180;
+      return Math.abs(delta) < 1;
+    };
+    expect(rotated.mapBearing).not.toBeCloseTo(rotated.heading, 0);
+    expect(angleClose(rotated.angle, rotated.relative), 'flèche alignée sur la carte pivotée').toBe(
+      true,
+    );
+
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('simule une navigation complète du départ à l’arrivée sans GPS réel', async ({ page }, testInfo) => {
+    test.setTimeout(90_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.772, lon: 4.853 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    expect(requests[0].searchParams.get('fromLat')).toBe('45.772');
+    expect(requests[0].searchParams.get('fromLon')).toBe('4.853');
+    await expect(planner.locator('.route-option')).toHaveCount(3);
+    await expect(planner.locator('.route-start-btn')).toBeVisible();
+    const simulateButton = planner.locator('.route-simulate-btn');
+    await expect(simulateButton).toBeVisible();
+    await expect(simulateButton).toContainText('Simuler la navigation');
+    await simulateButton.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(500);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-route-simulate-button.png`,
+    });
+
+    await simulateButton.click();
+    // La simulation démarre immédiatement depuis le départ, en temps réel (×1),
+    // sans aucun suivi GPS réel.
+    const simulationNotice = page.locator('.nav-simulation');
+    await expect(simulationNotice).toBeVisible();
+    await expect(simulationNotice).toContainText('Simulation de navigation en cours');
+    const scaleSelect = page.locator('.nav-simulation-scale');
+    await expect(scaleSelect).toBeVisible();
+    await expect(scaleSelect).toHaveValue('1');
+    await expect(scaleSelect.locator('option')).toHaveCount(10);
+    expect(await scaleSelect.locator('option').allTextContents()).toEqual([
+      '×1 temps réel',
+      '×2',
+      '×3',
+      '×4',
+      '×5',
+      '×6',
+      '×7',
+      '×8',
+      '×9',
+      '×10',
+    ]);
+    await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
+    await expect(page.locator('.nav-instruction')).not.toBeEmpty();
+    await expect.poll(async () => (await readGeoMock(page)).activeWakeLocks).toBe(1);
+    const initialRemaining = (
+      await page.locator('.nav-remaining-distance').textContent()
+    )?.trim();
+    let geoState = await readGeoMock(page);
+    expect(geoState.watchOptions, 'aucun watchPosition en simulation').toHaveLength(0);
+    expect(geoState.activeWatchers).toBe(0);
+    expect(geoState.speech[0]).toBe(MOCK_STREET_START);
+    expect(geoState.wakeRequests).toEqual(['screen']);
+
+    const readSimulatedSpeedKmh = async () => {
+      const text = (await page.locator('.nav-speed').textContent()) ?? '';
+      const match = /([\d,]+)\s*km\/h/.exec(text);
+      return match ? Number(match[1].replace(',', '.')) : 0;
+    };
+    // En temps réel, le véhicule accélère depuis l’arrêt et roule à la limitation
+    // de l’étape (50 km/h) sans la dépasser.
+    await expect
+      .poll(readSimulatedSpeedKmh, { timeout: 6000 })
+      .toBeGreaterThan(20);
+    await expect.poll(readSimulatedSpeedKmh).toBeLessThanOrEqual(50);
+    await expect
+      .poll(
+        async () => (await page.locator('.nav-remaining-distance').textContent())?.trim() ?? '',
+        { timeout: 12_000 },
+      )
+      .not.toBe(initialRemaining);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-simulation.png`,
+    });
+    await assertNavigationOverlaysHidden(page);
+
+    // L’utilisateur accélère la simulation en direct jusqu’à ×10.
+    await scaleSelect.selectOption('10');
+    await expect(scaleSelect).toHaveValue('10');
+    await expect
+      .poll(async () => (await readGeoMock(page)).speech.length, { timeout: 15_000 })
+      .toBeGreaterThan(1);
+
+    // Sans GPS réel, le guidage simulé poursuit seul jusqu’à l’arrivée.
+    const arrived = page.locator('.nav-arrived');
+    await expect(arrived).toBeVisible({ timeout: 45_000 });
+    await expect(arrived).toContainText('Vous êtes arrivé');
+    await expect(arrived).toContainText('Lyon');
+    await expect(page.locator('.nav-simulation')).toHaveCount(0);
+    await expect(page.locator('.nav-simulation-scale')).toHaveCount(0);
+    geoState = await readGeoMock(page);
+    expect(geoState.watchOptions, 'aucun watchPosition en simulation').toHaveLength(0);
+    expect(geoState.activeWatchers).toBe(0);
+    expect(geoState.activeWakeLocks).toBe(0);
+    expect(geoState.wakeRequests).toEqual(['screen']);
+    expect(geoState.speech.at(-1)).toBe('Vous êtes arrivé à destination.');
+    await page.waitForTimeout(500);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-simulation-arrived.png`,
+    });
+
+    await page.locator('.nav-finish-btn').click();
+    await expect(page.locator('.nav-instruction-anchor')).toHaveCount(0);
+    await expect(page.locator('.top-hud')).toBeVisible();
+    await expect(page.locator('.map-dock')).toBeVisible();
+    await expect(page.locator('.route-planner')).toBeVisible();
     expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
   });
 });

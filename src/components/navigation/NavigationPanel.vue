@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   LocateFixed,
+  Play,
   RefreshCw,
   Square,
   WifiOff,
@@ -11,6 +14,10 @@ import {
 import type { NavigationGpsError, NavigationStatus } from '@/composables/useNavigation';
 import { fr } from '@/i18n/fr';
 import { isOverspeeding, type NavigationState } from '@/utils/navigation';
+import {
+  normalizeSimulationTimeScale,
+  SIMULATION_TIME_SCALE_OPTIONS,
+} from '@/utils/navigationSimulation';
 import { formatDistance, formatDuration, formatEta, formatSpeedKmh } from '@/utils/formatters';
 
 const props = defineProps<{
@@ -26,12 +33,18 @@ const props = defineProps<{
   notice: string;
   rerouteError: string;
   offline: boolean;
+  simulation?: boolean;
+  simulationTimeScale?: number;
 }>();
 
 const emit = defineEmits<{
   (e: 'stop'): void;
   (e: 'retry-gps'): void;
+  (e: 'set-simulation-time-scale', scale: number): void;
 }>();
+
+const DIAL_PANEL_ID = 'nav-dial-details';
+const detailsOpen = ref(false);
 
 const arrived = computed(() => props.status === 'arrived');
 const recalculating = computed(() => props.status === 'recalculating');
@@ -42,6 +55,17 @@ const remainingDurationSeconds = computed(
   () => props.progress?.remainingDurationSeconds ?? props.routeDurationSeconds,
 );
 const speedText = computed(() => formatSpeedKmh(props.speedMetersPerSecond));
+const speedValueText = computed(() => {
+  const speed = props.speedMetersPerSecond;
+  if (typeof speed !== 'number' || !Number.isFinite(speed) || speed < 0) {
+    return fr.routing.unavailableValue;
+  }
+  return String(Math.round(speed * 3.6));
+});
+const hasSpeed = computed(() => speedValueText.value !== fr.routing.unavailableValue);
+const speedAriaLabel = computed(() =>
+  fr.navigation.speedValueAriaLabel.replace('{speed}', speedText.value),
+);
 const speedLimitKmh = computed<number | null>(() => {
   const raw = props.progress?.currentStep?.speedLimitKmh;
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null;
@@ -51,6 +75,17 @@ const speedLimitAriaLabel = computed(
   () =>
     `${fr.navigation.speedLimitLabel} : ${speedLimitKmh.value ?? 0} ${fr.navigation.speedUnit}`,
 );
+// Anneau du cadran de vitesse : progression relative à la limitation connue
+// (ou à 130 km/h par défaut), bornée à 100 % pour rester lisible en survitesse.
+const speedGaugeStyle = computed(() => {
+  const speed = props.speedMetersPerSecond;
+  const valid = typeof speed === 'number' && Number.isFinite(speed) && speed >= 0;
+  const speedKmh = valid ? speed * 3.6 : 0;
+  const limit = speedLimitKmh.value;
+  const maxKmh = limit !== null ? Math.max(limit * 1.25, 30) : 130;
+  const progress = valid ? Math.max(0, Math.min(100, (speedKmh / maxKmh) * 100)) : 0;
+  return { '--nav-speed-progress': `${Math.round(progress)}%` };
+});
 const overspeed = computed(() =>
   isOverspeeding(props.speedMetersPerSecond, speedLimitKmh.value),
 );
@@ -87,14 +122,56 @@ const separateNotice = computed(() => {
 const showWaitingGps = computed(
   () => !props.progress && props.gpsPending && !showGpsError.value && !arrived.value,
 );
+const showSimulation = computed(() => props.simulation === true && !arrived.value);
+const currentSimulationTimeScale = computed(() =>
+  normalizeSimulationTimeScale(props.simulationTimeScale),
+);
+const simulationTimeScaleOptions = SIMULATION_TIME_SCALE_OPTIONS.map(scale => ({
+  value: scale,
+  label:
+    scale === 1
+      ? fr.navigation.simulation.timeScaleRealtimeOption
+      : fr.navigation.simulation.timeScaleOption.replace('{scale}', String(scale)),
+}));
+const hasNotices = computed(
+  () =>
+    overspeed.value ||
+    showGpsError.value ||
+    showGpsStale.value ||
+    showWaitingGps.value ||
+    recalculating.value ||
+    showOfflineNotice.value ||
+    showRerouteError.value ||
+    Boolean(separateNotice.value) ||
+    showSimulation.value,
+);
+
+watch(arrived, value => {
+  if (value) detailsOpen.value = false;
+});
+
+function handleStop() {
+  detailsOpen.value = false;
+  emit('stop');
+}
+
+function handleSimulationTimeScaleChange(event: Event) {
+  const target = event.target as HTMLSelectElement | null;
+  if (!target) return;
+  const parsed = Number(target.value);
+  emit('set-simulation-time-scale', normalizeSimulationTimeScale(parsed));
+}
 </script>
 
 <template>
-  <section class="hud-card nav-panel" role="region" :aria-label="fr.navigation.panelAriaLabel">
-    <div class="sheet-handle" aria-hidden="true" />
-
+  <section
+    class="nav-panel"
+    :class="{ 'nav-panel--arrived': arrived }"
+    role="region"
+    :aria-label="fr.navigation.panelAriaLabel"
+  >
     <template v-if="arrived">
-      <div class="nav-arrived">
+      <div class="hud-card nav-arrived">
         <span class="nav-arrived-icon" aria-hidden="true">
           <CheckCircle2 :size="22" />
         </span>
@@ -109,58 +186,23 @@ const showWaitingGps = computed(
     </template>
 
     <template v-else>
-      <div class="nav-summary">
-        <div class="nav-speed" :aria-label="fr.navigation.speedLabel">
-          <span class="nav-speed-value">{{ speedText }}</span>
+      <div v-if="hasNotices" class="nav-notices">
+        <div v-if="showSimulation" class="nav-notice nav-simulation" role="status" aria-live="polite">
+          <Play :size="13" aria-hidden="true" />
+          <span class="nav-notice-text">{{ fr.navigation.simulation.active }}</span>
+          <select
+            class="nav-simulation-scale"
+            :value="String(currentSimulationTimeScale)"
+            :aria-label="fr.navigation.simulation.timeScaleAriaLabel"
+            :title="fr.navigation.simulation.timeScaleAriaLabel"
+            @change="handleSimulationTimeScaleChange"
+          >
+            <option v-for="option in simulationTimeScaleOptions" :key="option.value" :value="String(option.value)">
+              {{ option.label }}
+            </option>
+          </select>
         </div>
 
-        <div
-          v-if="speedLimitKmh !== null"
-          class="nav-speed-limit"
-          :class="{ 'nav-speed-limit--exceeded': overspeed }"
-          role="img"
-          :aria-label="speedLimitAriaLabel"
-        >
-          <span class="nav-speed-limit-sign" aria-hidden="true">{{ speedLimitKmh }}</span>
-          <span class="nav-speed-limit-text">
-            {{ fr.navigation.speedLimitShort }} {{ speedLimitKmh }} {{ fr.navigation.speedUnit }}
-          </span>
-        </div>
-
-        <div class="nav-metrics">
-          <div class="nav-metric">
-            <span class="nav-metric-label">{{ fr.navigation.remainingDistanceLabel }}</span>
-            <span class="nav-metric-value nav-remaining-distance">
-              {{ formatDistance(remainingMeters) }}
-            </span>
-          </div>
-          <div class="nav-metric">
-            <span class="nav-metric-label">{{ fr.navigation.remainingDurationLabel }}</span>
-            <span class="nav-metric-value nav-remaining-duration">
-              {{ formatDuration(remainingDurationSeconds) }}
-            </span>
-          </div>
-          <div class="nav-metric nav-metric-eta">
-            <span class="nav-metric-label">{{ fr.navigation.etaLabel }}</span>
-            <span class="nav-metric-value nav-eta">{{ etaText }}</span>
-          </div>
-        </div>
-
-        <button type="button" class="btn btn-secondary btn-sm nav-stop-btn" @click="emit('stop')">
-          <Square :size="12" aria-hidden="true" />
-          <span>{{ fr.navigation.stop }}</span>
-        </button>
-      </div>
-
-      <p class="nav-destination">
-        <span class="nav-destination-label">{{ fr.navigation.destinationLabel }} :</span>
-        {{ props.destinationLabel }}
-      </p>
-
-      <div
-        v-if="overspeed || showGpsError || showGpsStale || showWaitingGps || recalculating || showOfflineNotice || showRerouteError || separateNotice"
-        class="nav-notices"
-      >
         <div v-if="overspeed" class="nav-notice nav-overspeed" role="alert">
           <AlertTriangle :size="15" aria-hidden="true" />
           <span class="nav-notice-text">{{ overspeedText }}</span>
@@ -224,104 +266,303 @@ const showWaitingGps = computed(
           <span class="nav-notice-text">{{ separateNotice }}</span>
         </div>
       </div>
+
+      <div class="nav-bottom">
+        <div
+          class="nav-speed-cluster"
+          role="group"
+          :aria-label="fr.navigation.speedClusterAriaLabel"
+        >
+          <div
+            class="nav-speed"
+            :class="{ 'nav-speed--overspeed': overspeed }"
+            :style="speedGaugeStyle"
+            role="img"
+            :aria-label="speedAriaLabel"
+          >
+            <span class="nav-speed-value">{{ speedValueText }}</span>
+            <template v-if="hasSpeed"
+              >{{ ' ' }}<span class="nav-speed-unit">{{ fr.navigation.speedUnit }}</span></template
+            >
+          </div>
+
+          <div
+            v-if="speedLimitKmh !== null"
+            class="nav-speed-limit"
+            :class="{ 'nav-speed-limit--exceeded': overspeed }"
+            role="img"
+            :aria-label="speedLimitAriaLabel"
+          >
+            <span class="nav-speed-limit-sign" aria-hidden="true">{{ speedLimitKmh }}</span>
+            <span class="nav-speed-limit-text">
+              {{ fr.navigation.speedLimitShort }} {{ speedLimitKmh }} {{ fr.navigation.speedUnit }}
+            </span>
+          </div>
+        </div>
+
+        <div class="nav-dock">
+          <section
+            v-show="detailsOpen"
+            :id="DIAL_PANEL_ID"
+            class="hud-card nav-dial-panel"
+            role="region"
+            :aria-label="fr.navigation.dialDetailsAriaLabel"
+          >
+            <div class="nav-detail-grid">
+              <div class="nav-detail-item">
+                <span class="nav-metric-label">{{ fr.navigation.remainingDistanceLabel }}</span>
+                <span class="nav-metric-value nav-remaining-distance">
+                  {{ formatDistance(remainingMeters) }}
+                </span>
+              </div>
+              <div class="nav-detail-item">
+                <span class="nav-metric-label">{{ fr.navigation.etaLabel }}</span>
+                <span class="nav-metric-value nav-eta">{{ etaText }}</span>
+              </div>
+            </div>
+
+            <p class="nav-destination">
+              <span class="nav-destination-label">{{ fr.navigation.destinationLabel }} :</span>
+              {{ props.destinationLabel }}
+            </p>
+
+            <button type="button" class="btn btn-secondary btn-sm nav-stop-btn" @click="handleStop">
+              <Square :size="12" aria-hidden="true" />
+              <span>{{ fr.navigation.stop }}</span>
+            </button>
+          </section>
+
+          <div class="hud-card nav-bar nav-summary">
+            <div class="nav-metric nav-time-metric">
+              <span class="nav-metric-label">{{ fr.navigation.remainingDurationLabel }}</span>
+              <span class="nav-metric-value nav-remaining-duration">
+                {{ formatDuration(remainingDurationSeconds) }}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              class="nav-dial-toggle"
+              :aria-expanded="detailsOpen ? 'true' : 'false'"
+              :aria-controls="DIAL_PANEL_ID"
+              :aria-label="
+                detailsOpen ? fr.navigation.dialCloseAriaLabel : fr.navigation.dialOpenAriaLabel
+              "
+              @click="detailsOpen = !detailsOpen"
+            >
+              <ChevronDown v-if="detailsOpen" :size="20" aria-hidden="true" />
+              <ChevronUp v-else :size="20" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </div>
     </template>
   </section>
 </template>
 
 <style scoped>
 .nav-panel {
-  display: grid;
-  gap: 8px;
-  padding: 12px 14px 12px;
-  border-radius: 18px;
-}
-
-.sheet-handle {
-  display: none;
-  width: 36px;
-  height: 4px;
-  border-radius: 999px;
-  background: #cbd5e1;
-  margin: 0 auto 0;
-}
-
-.nav-summary {
   display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+  pointer-events: none;
+}
+
+.nav-panel > * {
+  pointer-events: auto;
+}
+
+.nav-panel--arrived {
   align-items: center;
-  gap: 10px;
+}
+
+.nav-bottom {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
   min-width: 0;
+  pointer-events: none;
+}
+
+/* Cadrans ronds en bas à gauche : compteur de vitesse + limitation. */
+.nav-speed-cluster {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  padding: 4px 0 0 4px;
+  pointer-events: auto;
 }
 
 .nav-speed {
-  flex-shrink: 0;
-  display: grid;
-  place-items: center;
-  min-width: 68px;
-  padding: 6px 8px;
-  border-radius: 12px;
-  background: var(--primary-soft);
-  color: var(--primary-strong);
-  font-size: 13px;
-  font-weight: 800;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  --nav-speed-progress: 0%;
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 82px;
+  height: 82px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 50% 28%, rgba(45, 212, 191, 0.35), transparent 58%),
+    linear-gradient(155deg, #0f172a 0%, #134e4a 100%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #f8fafc;
+  box-shadow:
+    0 12px 28px rgba(15, 23, 42, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  text-align: center;
+  transition: box-shadow 0.2s ease, background 0.2s ease;
+}
+
+.nav-speed::before {
+  content: '';
+  position: absolute;
+  inset: -5px;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 210deg,
+    #14b8a6 0%,
+    #5eead4 var(--nav-speed-progress),
+    rgba(255, 255, 255, 0.2) var(--nav-speed-progress),
+    rgba(255, 255, 255, 0.14) 100%
+  );
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+  pointer-events: none;
 }
 
 .nav-speed-value {
-  line-height: 1.15;
+  font-size: 24px;
+  font-weight: 850;
+  line-height: 1;
+  letter-spacing: -0.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-speed-unit {
+  margin-top: 2px;
+  font-size: 9px;
+  font-weight: 750;
+  line-height: 1;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: rgba(204, 251, 241, 0.92);
+}
+
+.nav-speed--overspeed {
+  background:
+    radial-gradient(circle at 50% 28%, rgba(251, 113, 133, 0.38), transparent 58%),
+    linear-gradient(155deg, #3b0a16 0%, #881337 100%);
+  box-shadow:
+    0 12px 30px rgba(190, 18, 60, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.nav-speed--overspeed::before {
+  background: conic-gradient(
+    from 210deg,
+    #f43f5e 0%,
+    #fda4af var(--nav-speed-progress),
+    rgba(255, 255, 255, 0.2) var(--nav-speed-progress),
+    rgba(255, 255, 255, 0.14) 100%
+  );
 }
 
 .nav-speed-limit {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 8px 4px 4px;
-  border-radius: 12px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 62px;
+  height: 62px;
+  margin-bottom: 2px;
+  border-radius: 50%;
+  background: #ffffff;
   color: var(--ink);
+  box-shadow:
+    0 10px 24px rgba(15, 23, 42, 0.28),
+    0 0 0 1px rgba(15, 23, 42, 0.06);
+  transition: box-shadow 0.18s ease;
 }
 
 .nav-speed-limit-sign {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 999px;
-  background: #ffffff;
-  border: 3.5px solid #dc2626;
-  color: #111827;
-  font-size: 12px;
-  font-weight: 800;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  border: 6px solid #dc2626;
+  background: radial-gradient(circle at 50% 32%, #ffffff 0%, #f1f5f9 100%);
+  color: #0f172a;
+  font-size: 20px;
+  font-weight: 850;
   line-height: 1;
   font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px rgba(220, 38, 38, 0.18);
 }
 
 .nav-speed-limit-text {
-  font-size: 11.5px;
-  font-weight: 700;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
   white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-  color: var(--muted);
+  border: 0;
 }
 
 .nav-speed-limit--exceeded {
-  background: var(--danger-soft);
-  border-color: rgba(190, 18, 60, 0.35);
+  box-shadow:
+    0 0 0 4px rgba(244, 63, 94, 0.22),
+    0 12px 28px rgba(190, 18, 60, 0.4);
+  animation: nav-limit-pulse 1.4s ease-in-out infinite;
 }
 
-.nav-speed-limit--exceeded .nav-speed-limit-text {
-  color: #9f1239;
+.nav-speed-limit--exceeded .nav-speed-limit-sign {
+  border-color: #e11d48;
+  color: #be123c;
 }
 
-.nav-metrics {
+@keyframes nav-limit-pulse {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 4px rgba(244, 63, 94, 0.18),
+      0 12px 28px rgba(190, 18, 60, 0.32);
+  }
+  50% {
+    box-shadow:
+      0 0 0 8px rgba(244, 63, 94, 0.08),
+      0 12px 30px rgba(190, 18, 60, 0.45);
+  }
+}
+
+.nav-dock {
   display: flex;
-  align-items: stretch;
-  gap: 10px;
-  min-width: 0;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
   flex: 1;
+  min-width: 0;
+  pointer-events: auto;
+}
+
+.nav-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 7px 6px 12px;
+  border-radius: 16px;
 }
 
 .nav-metric {
@@ -330,11 +571,16 @@ const showWaitingGps = computed(
   min-width: 0;
 }
 
+.nav-time-metric {
+  flex-shrink: 0;
+  padding: 0 2px;
+}
+
 .nav-metric-label {
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.4px;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
@@ -342,20 +588,76 @@ const showWaitingGps = computed(
 }
 
 .nav-metric-value {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 750;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.nav-metric-eta .nav-metric-value {
+.nav-dial-toggle {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--primary);
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(13, 148, 136, 0.32);
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+
+.nav-dial-toggle:hover {
+  background: var(--primary-strong);
+}
+
+.nav-dial-toggle[aria-expanded='true'] {
+  background: var(--primary-strong);
+}
+
+.nav-dial-panel {
+  display: grid;
+  gap: 8px;
+  width: min(270px, 100%);
+  padding: 10px 12px;
+  border-radius: 14px;
+  animation: nav-dial-in 0.16s ease-out;
+}
+
+@keyframes nav-dial-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.nav-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 14px;
+  align-items: end;
+}
+
+.nav-detail-item {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.nav-detail-item .nav-eta {
   color: var(--primary-strong);
 }
 
 .nav-stop-btn {
-  flex-shrink: 0;
-  align-self: center;
+  width: 100%;
+  justify-content: center;
 }
 
 .nav-destination {
@@ -376,6 +678,8 @@ const showWaitingGps = computed(
 .nav-notices {
   display: grid;
   gap: 6px;
+  width: min(380px, 100%);
+  margin-left: auto;
 }
 
 .nav-notice {
@@ -435,6 +739,32 @@ const showWaitingGps = computed(
   color: var(--primary-strong);
 }
 
+.nav-simulation {
+  background: var(--primary-soft);
+  border-color: rgba(13, 148, 136, 0.25);
+  color: var(--primary-strong);
+}
+
+.nav-simulation-scale {
+  flex-shrink: 0;
+  min-height: 28px;
+  padding: 3px 6px;
+  border: 1px solid rgba(13, 148, 136, 0.35);
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--primary-strong);
+  font-size: 11.5px;
+  font-weight: 800;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.nav-simulation-scale:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
 .nav-notice-info {
   background: var(--success-soft);
   border-color: rgba(21, 128, 61, 0.25);
@@ -445,6 +775,9 @@ const showWaitingGps = computed(
   display: flex;
   align-items: center;
   gap: 10px;
+  width: min(420px, 100%);
+  padding: 10px 12px;
+  border-radius: 16px;
 }
 
 .nav-arrived-icon {
@@ -501,35 +834,71 @@ const showWaitingGps = computed(
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .nav-speed-limit--exceeded {
+    animation: none;
+  }
+}
+
 @media (max-width: 767px) {
   .nav-panel {
-    padding: 8px 12px 10px;
     gap: 6px;
-    border-radius: 18px 18px 14px 14px;
   }
 
-  .sheet-handle {
-    display: block;
-  }
-
-  .nav-summary {
-    flex-wrap: wrap;
+  .nav-bottom {
     gap: 8px;
+  }
+
+  .nav-speed-cluster {
+    gap: 8px;
+    padding-left: 3px;
   }
 
   .nav-speed {
-    min-width: 62px;
+    width: 72px;
+    height: 72px;
   }
 
-  .nav-metrics {
-    order: 3;
-    flex-basis: 100%;
-    justify-content: space-between;
-    gap: 8px;
+  .nav-speed-value {
+    font-size: 21px;
   }
 
-  .nav-stop-btn {
-    margin-left: auto;
+  .nav-speed-unit {
+    font-size: 8px;
+    letter-spacing: 0.6px;
+  }
+
+  .nav-speed-limit {
+    width: 54px;
+    height: 54px;
+  }
+
+  .nav-speed-limit-sign {
+    border-width: 5px;
+    font-size: 17.5px;
+  }
+
+  .nav-dock {
+    gap: 6px;
+  }
+
+  .nav-summary {
+    gap: 6px;
+    padding: 5px 6px 5px 10px;
+    border-radius: 14px;
+  }
+
+  .nav-time-metric {
+    padding: 0 2px;
+  }
+
+  .nav-dial-toggle {
+    width: 42px;
+    height: 42px;
+  }
+
+  .nav-notices {
+    width: min(380px, 100%);
   }
 }
 </style>
