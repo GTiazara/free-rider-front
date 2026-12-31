@@ -1,6 +1,9 @@
 export const fr = {
   appName: 'LogPoseMap',
   tagline: 'Navigation intelligente, communautaire & motard',
+  version: {
+    label: 'Version',
+  },
   tabs: {
     map: 'Carte',
     explore: 'Explorer',

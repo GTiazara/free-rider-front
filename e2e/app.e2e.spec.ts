@@ -84,15 +84,30 @@ test.describe('LogPoseMap 0.1.0 — Non-régression E2E & affichage', () => {
     await page.goto('/');
     await expect(page).toHaveURL(/\/tabs\/carte$/);
 
+    const iconLink = page.locator('link[rel="icon"][type="image/svg+xml"]');
+    await expect(iconLink).toHaveAttribute('href', '/icons/logposemap-icon.svg');
+    const iconResponse = await page.request.get('/icons/logposemap-icon.svg');
+    expect(iconResponse.ok(), 'icône Log Pose servie').toBe(true);
+    expect(iconResponse.headers()['content-type']).toContain('image/svg+xml');
+
     const mapCanvas = page.locator('.fr-map-canvas');
     const searchInput = page.locator('input[type="search"]');
     const dock = page.locator('.map-dock');
     const tabBar = page.locator('ion-tab-bar');
+    const desktopVersion = page.locator('.brand-version');
+    const mobileVersion = page.locator('.mobile-version');
+    const visibleVersion = testInfo.project.name === 'mobile' ? mobileVersion : desktopVersion;
+    const hiddenVersion = testInfo.project.name === 'mobile' ? desktopVersion : mobileVersion;
 
     await expect(mapCanvas).toBeVisible();
     await expect(searchInput).toBeVisible();
     await expect(dock).toBeVisible();
     await expect(tabBar).toBeVisible();
+    await expect(visibleVersion).toBeVisible();
+    await expect(visibleVersion).toContainText('v0.1.0');
+    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.1.0');
+    await expect(hiddenVersion).toBeHidden();
+    await assertInsideViewport(page, visibleVersion, 'Version de l’application');
 
     // Laisse MapLibre rendre les tuiles si accessibles
     await page.waitForTimeout(2500);
@@ -124,6 +139,7 @@ test.describe('LogPoseMap 0.1.0 — Non-régression E2E & affichage', () => {
     const searchRect = await getRect(page.locator('.search-capsule'));
     const dockRect = await getRect(dock);
     const tabBarRect = await getRect(tabBar);
+    const versionRect = await getRect(visibleVersion);
     await assertInsideViewport(page, page.locator('.search-capsule'), 'Barre de recherche');
     await assertInsideViewport(page, dock, 'Dock carte');
     await assertInsideViewport(page, tabBar, 'Barre d’onglets');
@@ -131,6 +147,9 @@ test.describe('LogPoseMap 0.1.0 — Non-régression E2E & affichage', () => {
     expect(rectsOverlap(searchRect, dockRect), 'recherche et dock ne se chevauchent pas').toBe(false);
     expect(rectsOverlap(dockRect, tabBarRect), 'dock et tab bar ne se chevauchent pas').toBe(false);
     expect(rectsOverlap(searchRect, tabBarRect), 'recherche et tab bar ne se chevauchent pas').toBe(false);
+    expect(rectsOverlap(versionRect, searchRect), 'version et recherche ne se chevauchent pas').toBe(false);
+    expect(rectsOverlap(versionRect, dockRect), 'version et dock ne se chevauchent pas').toBe(false);
+    expect(rectsOverlap(versionRect, tabBarRect), 'version et tab bar ne se chevauchent pas').toBe(false);
 
     await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-map.png` });
     expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
@@ -196,9 +215,13 @@ test.describe('LogPoseMap 0.1.0 — Non-régression E2E & affichage', () => {
     const sheetRect = await getRect(sheet);
     const tabBarRect = await getRect(page.locator('ion-tab-bar'));
     const dockRect = await getRect(page.locator('.map-dock'));
+    const visibleVersion = testInfo.project.name === 'mobile' ? page.locator('.mobile-version') : page.locator('.brand-version');
+    const versionRect = await getRect(visibleVersion);
 
     expect(rectsOverlap(sheetRect, tabBarRect), 'fiche lieu et tab bar ne se chevauchent pas').toBe(false);
     expect(rectsOverlap(sheetRect, dockRect), 'fiche lieu et dock ne se chevauchent pas').toBe(false);
+    expect(rectsOverlap(versionRect, sheetRect), 'version et fiche lieu ne se chevauchent pas').toBe(false);
+    expect(rectsOverlap(versionRect, dockRect), 'version et dock ne se chevauchent pas').toBe(false);
 
     await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-place.png` });
 

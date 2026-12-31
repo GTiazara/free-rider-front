@@ -17,6 +17,7 @@ import AddressSearchBar from '@/components/search/AddressSearchBar.vue';
 import PlaceSummarySheet from '@/components/search/PlaceSummarySheet.vue';
 import { useAddressSearch } from '@/composables/useAddressSearch';
 import { useMapState } from '@/composables/useMapState';
+import { APP_VERSION, formatAppVersion } from '@/config/appVersion';
 import { getMapConfig } from '@/config/mapConfig';
 import { fr } from '@/i18n/fr';
 import { createGeocodingClient } from '@/services/geocoding';
@@ -24,6 +25,8 @@ import { createGeolocationAdapter } from '@/services/geolocation';
 import type { GeocodingPlace, MapStatus, MapViewportState } from '@/types/geo';
 
 const config = getMapConfig();
+const appVersionText = formatAppVersion();
+const appVersionLabel = `${fr.version.label} ${APP_VERSION}`;
 const mapState = useMapState();
 const geoAdapter = createGeolocationAdapter();
 const geocodingClient = createGeocodingClient(config.apiBaseUrl);
@@ -192,6 +195,9 @@ onBeforeUnmount(() => {
                 <Navigation2 :size="15" />
               </span>
               <span class="brand-name">{{ fr.appName }}</span>
+              <span class="brand-version" :title="appVersionLabel">
+                <span class="sr-only">{{ fr.version.label }} </span>{{ appVersionText }}
+              </span>
             </div>
 
             <AddressSearchBar
@@ -273,6 +279,10 @@ onBeforeUnmount(() => {
             </Transition>
           </div>
         </header>
+
+        <span class="hud-card mobile-version" :title="appVersionLabel">
+          <span class="sr-only">{{ fr.version.label }} </span>{{ appVersionText }}
+        </span>
 
         <!-- Dock d'actions rapides vertical (style GeoPinpoint .action-shortcuts) -->
         <nav class="map-overlay map-dock" aria-label="Contrôles de la carte">
@@ -423,6 +433,36 @@ onBeforeUnmount(() => {
   color: var(--ink);
 }
 
+.brand-version {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mobile-version {
+  display: none;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .top-search {
   flex: 1;
   max-width: 520px;
@@ -543,6 +583,25 @@ onBeforeUnmount(() => {
 
   .brand-pill {
     display: none;
+  }
+
+  .mobile-version {
+    display: inline-flex;
+    align-items: center;
+    position: absolute;
+    left: 10px;
+    bottom: max(46px, calc(var(--place-sheet-h, 0px) + 22px));
+    z-index: 20;
+    padding: 4px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.3;
+    font-variant-numeric: tabular-nums;
+    color: var(--primary-strong);
+    white-space: nowrap;
+    pointer-events: none;
+    transition: bottom 0.18s ease;
   }
 
   .top-search {

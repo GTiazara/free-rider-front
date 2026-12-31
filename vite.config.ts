@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { fileURLToPath, URL } from 'node:url';
 import { loadEnv } from 'vite';
 import vue from '@vitejs/plugin-vue';
@@ -9,11 +10,20 @@ function normalizeBase(raw: string | undefined): string {
   return `/${value.replace(/^\/+|\/+$/g, '')}/`;
 }
 
+function readPackageVersion(): string {
+  const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version?: string };
+  if (!pkg.version) throw new Error('package.json doit contenir une version');
+  return pkg.version;
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
 
   return {
     base: normalizeBase(env.VITE_BASE_PATH),
+    define: {
+      __APP_VERSION__: JSON.stringify(readPackageVersion()),
+    },
     plugins: [vue()],
     resolve: {
       alias: {
