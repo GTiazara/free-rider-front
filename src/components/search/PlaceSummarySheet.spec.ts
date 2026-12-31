@@ -25,6 +25,28 @@ describe('PlaceSummarySheet', () => {
     expect(wrapper.emitted('close')).toHaveLength(1);
   });
 
+  it('propose un bouton « Calculer l’itinéraire » actif qui émet route', async () => {
+    const wrapper = mount(PlaceSummarySheet, {
+      props: {
+        place: {
+          id: 'photon:N:10',
+          label: 'Place Bellecour',
+          subtitle: '69002 Lyon, France',
+          lat: 45.75781,
+          lon: 4.83202,
+          type: 'square',
+        },
+      },
+    });
+
+    const routeButton = wrapper.find('.sheet-actions .btn-primary');
+    expect(routeButton.text()).toContain('Calculer l’itinéraire');
+    expect(routeButton.attributes('disabled')).toBeUndefined();
+
+    await routeButton.trigger('click');
+    expect(wrapper.emitted('route')).toHaveLength(1);
+  });
+
   it('n’affiche pas « Coordonnées copiées » si le presse-papiers est indisponible', async () => {
     const originalClipboard = navigator.clipboard;
     Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });

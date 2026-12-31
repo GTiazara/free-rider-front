@@ -1,0 +1,194 @@
+import { mount } from '@vue/test-utils';
+import { describe, expect, it } from 'vitest';
+import { fr } from '@/i18n/fr';
+import type { RouteDestination, RouteOption } from '@/types/routing';
+import RoutePlannerPanel from './RoutePlannerPanel.vue';
+
+const destination: RouteDestination = {
+  id: 'photon:N:1',
+  label: 'Place Bellecour',
+  subtitle: '69002 Lyon, France',
+  coords: { lat: 45.7575, lon: 4.8322 },
+};
+
+const primaryRoute: RouteOption = {
+  id: 'primary',
+  profile: 'car',
+  distanceMeters: 17407,
+  durationSeconds: 1565,
+  geometry: [
+    { lat: 45.764, lon: 4.8357 },
+    { lat: 45.7575, lon: 4.8322 },
+  ],
+};
+
+const alternateRoute: RouteOption = {
+  ...primaryRoute,
+  id: 'alternate-1',
+  distanceMeters: 10566,
+  durationSeconds: 1430,
+};
+
+function mountPanel(overrides: Record<string, unknown> = {}) {
+  return mount(RoutePlannerPanel, {
+    props: {
+      destination,
+      status: 'idle',
+      profile: 'car',
+      avoidOptions: {
+        avoidHighways: false,
+        avoidTolls: false,
+        avoidFerries: false,
+      },
+      routes: [],
+      selectedRouteId: null,
+      originMode: 'center',
+      hasUserLocation: false,
+      errorMessage: '',
+      ...overrides,
+    },
+  });
+}
+
+describe('RoutePlannerPanel', () => {
+  it('affiche la destination, le profil et l’invite sans GPS puis émet close', async () => {
+    const wrapper = mountPanel();
+
+    expect(wrapper.text()).toContain('Place Bellecour');
+    expect(wrapper.text()).toContain('69002 Lyon, France');
+    expect(wrapper.text()).toContain(fr.routing.idleCenterHint);
+    expect(wrapper.find('.route-origin-btn').text()).toContain(fr.routing.originCenter);
+    expect(wrapper.text()).not.toContain(fr.routing.originUser);
+
+    await wrapper.find(`button[aria-label="${fr.routing.closeAriaLabel}"]`).trigger('click');
+    expect(wrapper.emitted('close')).toHaveLength(1);
+  });
+
+  it('propose les 4 profils avec aria-pressed et émet select-profile', async () => {
+    const wrapper = mountPanel({ profile: 'motorcycle' });
+
+    const profileButtons = wrapper.findAll('.route-profile-btn');
+    expect(profileButtons).toHaveLength(4);
+    expect(profileButtons.map(button => button.text())).toEqual([
+      'Voiture',
+      'Moto',
+      'Vélo',
+      'Piéton',
+    ]);
+    expect(profileButtons[1].attributes('aria-pressed')).toBe('true');
+    expect(profileButtons[0].attributes('aria-pressed')).toBe('false');
+
+    await profileButtons[2].trigger('click');
+    expect(wrapper.emitted('select-profile')).toEqual([['bicycle']]);
+  });
+
+  it('affiche « Ma position » et émet select-origin selon le choix', async () => {
+    const wrapper = mountPanel({ hasUserLocation: true, originMode: 'user' });
+
+    const originButtons = wrapper.findAll('.route-origin-btn');
+    expect(originButtons).toHaveLength(2);
+    expect(originButtons[0].text()).toContain(fr.routing.originUser);
+    expect(originButtons[0].attributes('aria-pressed')).toBe('true');
+    expect(originButtons[1].attributes('aria-pressed')).toBe('false');
+
+    await originButtons[1].trigger('click');
+    expect(wrapper.emitted('select-origin')).toEqual([['center']]);
+  });
+
+  it('propose les options d’évitement pertinentes pour la voiture avec aria-pressed et émet set-avoid', async () => {
+    const wrapper = mountPanel();
+
+    const avoidButtons = wrapper.findAll('.route-avoid-btn');
+    expect(avoidButtons).toHaveLength(3);
+    expect(avoidButtons.map(button => button.text())).toEqual([
+      fr.routing.avoid.highways,
+      fr.routing.avoid.tolls,
+      fr.routing.avoid.ferries,
+    ]);
+    expect(avoidButtons[0].attributes('aria-label')).toBe(fr.routing.avoid.highwaysAriaLabel);
+    expect(avoidButtons[0].attributes('aria-pressed')).toBe('false');
+    expect(avoidButtons[1].attributes('aria-pressed')).toBe('false');
+    expect(avoidButtons[2].attributes('aria-pressed')).toBe('false');
+    expect(wrapper.text()).toContain(fr.routing.avoid.label);
+
+    await avoidButtons[1].trigger('click');
+    expect(wrapper.emitted('set-avoid')).toEqual([['avoidTolls', true]]);
+  });
+
+  it('émet false pour désactiver une option déjà active et filtre les options selon le profil', async () => {
+    const wrapper = mountPanel({
+      profile: 'car',
+      avoidOptions: { avoidHighways: true, avoidTolls: false, avoidFerries: true },
+    });
+
+    const avoidButtons = wrapper.findAll('.route-avoid-btn');
+    expect(avoidButtons[0].attributes('aria-pressed')).toBe('true');
+    expect(avoidButtons[2].attributes('aria-pressed')).toBe('true');
+    await avoidButtons[0].trigger('click');
+    expect(wrapper.emitted('set-avoid')).toEqual([['avoidHighways', false]]);
+
+    const bicycle = mountPanel({ profile: 'bicycle' });
+    const bicycleButtons = bicycle.findAll('.route-avoid-btn');
+    expect(bicycleButtons).toHaveLength(1);
+    expect(bicycleButtons[0].text()).toBe(fr.routing.avoid.ferries);
+    expect(bicycleButtons[0].attributes('aria-label')).toBe(fr.routing.avoid.ferriesAriaLabel);
+
+    const motorcycle = mountPanel({ profile: 'motorcycle' });
+    expect(motorcycle.findAll('.route-avoid-btn')).toHaveLength(3);
+
+    const pedestrian = mountPanel({ profile: 'pedestrian' });
+    const pedestrianButtons = pedestrian.findAll('.route-avoid-btn');
+    expect(pedestrianButtons).toHaveLength(1);
+    expect(pedestrianButtons[0].text()).toBe(fr.routing.avoid.ferries);
+  });
+
+  it('affiche l’état de chargement', () => {
+    const wrapper = mountPanel({ status: 'loading' });
+
+    expect(wrapper.find('[role="status"]').text()).toContain(fr.routing.loading);
+  });
+
+  it('affiche les itinéraires avec distance, durée et ETA, et émet select-route', async () => {
+    const wrapper = mountPanel({
+      status: 'success',
+      routes: [primaryRoute, alternateRoute],
+      selectedRouteId: 'primary',
+    });
+
+    const options = wrapper.findAll('.route-option');
+    expect(options).toHaveLength(2);
+    expect(options[0].text()).toContain(fr.routing.primary);
+    expect(options[1].text()).toContain(`${fr.routing.alternate} 1`);
+    expect(options[0].text()).toContain('17,4 km');
+    expect(options[0].text()).toContain('26 min');
+    expect(options[0].text()).toMatch(/Arrivée prévue à \d{2}:\d{2}/);
+    expect(options[1].text()).toContain('10,6 km');
+    expect(options[1].text()).toContain('24 min');
+    expect(options[0].attributes('aria-pressed')).toBe('true');
+    expect(options[1].attributes('aria-pressed')).toBe('false');
+
+    await options[1].trigger('click');
+    expect(wrapper.emitted('select-route')).toEqual([['alternate-1']]);
+  });
+
+  it('affiche un état vide avec bouton Réessayer', async () => {
+    const wrapper = mountPanel({ status: 'empty', errorMessage: fr.routing.errorNoRoute });
+
+    expect(wrapper.text()).toContain(fr.routing.errorNoRoute);
+    expect(wrapper.find('.route-retry').text()).toContain(fr.routing.retry);
+
+    await wrapper.find('.route-retry').trigger('click');
+    expect(wrapper.emitted('retry')).toHaveLength(1);
+  });
+
+  it('affiche une erreur accessible avec bouton Réessayer', async () => {
+    const wrapper = mountPanel({ status: 'error', errorMessage: fr.routing.errorTimeout });
+
+    const alert = wrapper.find('[role="alert"]');
+    expect(alert.exists()).toBe(true);
+    expect(alert.text()).toContain(fr.routing.errorTimeout);
+
+    await alert.find('.route-retry').trigger('click');
+    expect(wrapper.emitted('retry')).toHaveLength(1);
+  });
+});

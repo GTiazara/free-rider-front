@@ -1,14 +1,18 @@
 # logposemap-front
 
-Frontend mobile-first de **LogPoseMap** (version `0.1.0`) — Vue 3 + TypeScript + Ionic Vue + Capacitor + MapLibre.
+Frontend mobile-first de **LogPoseMap** (version `0.2.0`) — Vue 3 + TypeScript + Ionic Vue + Capacitor + MapLibre.
 
-## Fonctionnalités 0.1.0
+## Fonctionnalités 0.2.0
 
 - Barre de navigation inférieure à 5 onglets (`Carte`, `Explorer`, `Communauté`, `Trajets`, `Profil`).
 - Carte interactive MapLibre / OpenStreetMap plein écran (déplacement, zoom, orientation, boussole, échelle).
 - Localisation utilisateur sur action explicite avec gestion du refus de permission et d'indisponibilité GPS.
 - Recherche d'adresses par autocomplétion (anti-rebond, annulation des requêtes obsolètes) avec sélection, marqueur de destination et fiche synthétique du lieu.
-- États réseau/tuiles, GPS et recherche suivis séparément.
+- Calcul d'itinéraires depuis la fiche lieu : origine « Ma position » ou « Partir d'ici » (centre de la carte), profils Voiture/Moto/Vélo/Piéton, jusqu'à 3 itinéraires (principal + alternatives), distance, durée et heure d'arrivée prévue.
+- Options d'évitement dans le panneau d'itinéraire : « Éviter » Autoroutes / Péages / Bacs selon le profil (Voiture et Moto : les trois ; Vélo et Piéton : Bacs), recalcul automatique à chaque changement et préférences conservées lorsqu'on change de profil.
+- Tracés MapLibre superposés avec mise en avant de l'itinéraire sélectionné (contour + ligne teal, alternatives en pointillés gris), marqueur de départ et cadrage automatique au-dessus du panneau.
+- États dégradés : invite sans GPS, chargement, aucun itinéraire, erreur réseau/timeout avec bouton « Réessayer », fermeture du panneau restaurant la fiche lieu.
+- États réseau/tuiles, GPS, recherche et routage suivis séparément.
 
 ## Variables d'environnement
 
@@ -28,8 +32,11 @@ npm install
 npm run dev
 npm run build
 npm test
+npm run test:e2e
 npm run cap:sync
 ```
+
+Les tests E2E Playwright nécessitent la stack Docker locale (`docker compose up -d --build` depuis la racine) et s'exécutent contre l'application buildée servie par le conteneur `frontend` sur `http://localhost:8080`.
 
 ## Déployer sur GitHub Pages
 

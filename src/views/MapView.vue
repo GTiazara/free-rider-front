@@ -13,16 +13,20 @@ import {
   X,
 } from 'lucide-vue-next';
 import MapCanvas from '@/components/map/MapCanvas.vue';
+import RoutePlannerPanel from '@/components/routing/RoutePlannerPanel.vue';
 import AddressSearchBar from '@/components/search/AddressSearchBar.vue';
 import PlaceSummarySheet from '@/components/search/PlaceSummarySheet.vue';
 import { useAddressSearch } from '@/composables/useAddressSearch';
 import { useMapState } from '@/composables/useMapState';
+import { useRoutePlanner } from '@/composables/useRoutePlanner';
 import { APP_VERSION, formatAppVersion } from '@/config/appVersion';
 import { getMapConfig } from '@/config/mapConfig';
 import { fr } from '@/i18n/fr';
 import { createGeocodingClient } from '@/services/geocoding';
 import { createGeolocationAdapter } from '@/services/geolocation';
+import { createRoutingClient } from '@/services/routing';
 import type { GeocodingPlace, MapStatus, MapViewportState } from '@/types/geo';
+import type { RouteAvoidKey, RouteOriginMode, RouteProfile } from '@/types/routing';
 
 const config = getMapConfig();
 const appVersionText = formatAppVersion();
@@ -30,6 +34,7 @@ const appVersionLabel = `${fr.version.label} ${APP_VERSION}`;
 const mapState = useMapState();
 const geoAdapter = createGeolocationAdapter();
 const geocodingClient = createGeocodingClient(config.apiBaseUrl);
+const routingClient = createRoutingClient(config.apiBaseUrl);
 
 const search = useAddressSearch({
   client: geocodingClient,
@@ -37,6 +42,12 @@ const search = useAddressSearch({
   minChars: 3,
   limit: 8,
   getBiasLocation: () => mapState.userLocation.value ?? mapState.viewport.value.center,
+});
+
+const routePlanner = useRoutePlanner({
+  client: routingClient,
+  getMapCenter: () => mapState.viewport.value.center,
+  getUserLocation: () => mapState.userLocation.value,
 });
 
 const mapRef = ref<InstanceType<typeof MapCanvas> | null>(null);
@@ -128,18 +139,53 @@ async function handleLocate() {
 }
 
 function handleSelectPlace(place: GeocodingPlace) {
+  routePlanner.close();
   search.selectPlace(place);
   mapState.setSelectedPlace(place);
   mapRef.value?.flyTo({ lat: place.lat, lon: place.lon }, 15);
 }
 
 function handleClearSearch() {
+  routePlanner.close();
   search.clear();
   mapState.setSelectedPlace(null);
 }
 
 function handleClosePlaceSheet() {
+  routePlanner.close();
   mapState.setSelectedPlace(null);
+}
+
+function handleCalculateRoute() {
+  const place = mapState.selectedPlace.value;
+  if (!place) return;
+  search.closeDropdown();
+  routePlanner.open({
+    id: place.id,
+    label: place.label,
+    subtitle: place.subtitle,
+    coords: { lat: place.lat, lon: place.lon },
+  });
+}
+
+function handleCloseRoutePlanner() {
+  routePlanner.close();
+}
+
+function handleSelectRouteProfile(profile: RouteProfile) {
+  routePlanner.setProfile(profile);
+}
+
+function handleSelectRouteOrigin(mode: RouteOriginMode) {
+  routePlanner.setOriginMode(mode);
+}
+
+function handleSetRouteAvoidOption(key: RouteAvoidKey, enabled: boolean) {
+  routePlanner.setAvoidOption(key, enabled);
+}
+
+function handleSelectRoute(routeId: string) {
+  routePlanner.selectRoute(routeId);
 }
 
 function handleOnlineChange() {
@@ -163,6 +209,7 @@ onBeforeUnmount(() => {
   sheetObserver?.disconnect();
   sheetObserver = null;
   search.dispose();
+  routePlanner.dispose();
   window.removeEventListener('online', handleOnlineChange);
   window.removeEventListener('offline', handleOnlineChange);
 });
@@ -182,6 +229,10 @@ onBeforeUnmount(() => {
           :initial-viewport="mapState.viewport.value"
           :user-location="mapState.userLocation.value"
           :selected-place="mapState.selectedPlace.value"
+          :routes="routePlanner.routes.value"
+          :selected-route-id="routePlanner.selectedRouteId.value"
+          :route-origin-mode="routePlanner.originMode.value"
+          :route-padding-bottom="placeSheetHeight + 40"
           @status-change="handleMapStatus"
           @viewport-change="handleViewportChange"
           @bearing-change="handleBearingChange"
@@ -354,8 +405,28 @@ onBeforeUnmount(() => {
             ref="placeAnchorEl"
             class="map-overlay place-anchor"
           >
+            <RoutePlannerPanel
+              v-if="routePlanner.isOpen.value && routePlanner.destination.value"
+              :destination="routePlanner.destination.value"
+              :status="routePlanner.status.value"
+              :profile="routePlanner.profile.value"
+              :avoid-options="routePlanner.avoidOptions.value"
+              :routes="routePlanner.routes.value"
+              :selected-route-id="routePlanner.selectedRouteId.value"
+              :origin-mode="routePlanner.originMode.value"
+              :has-user-location="Boolean(mapState.userLocation.value)"
+              :error-message="routePlanner.errorMessage.value"
+              @close="handleCloseRoutePlanner"
+              @select-profile="handleSelectRouteProfile"
+              @set-avoid="handleSetRouteAvoidOption"
+              @select-origin="handleSelectRouteOrigin"
+              @select-route="handleSelectRoute"
+              @retry="routePlanner.retry"
+            />
             <PlaceSummarySheet
+              v-else
               :place="mapState.selectedPlace.value"
+              @route="handleCalculateRoute"
               @close="handleClosePlaceSheet"
             />
           </div>

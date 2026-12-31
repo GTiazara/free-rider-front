@@ -11,6 +11,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'route'): void;
 }>();
 
 const copied = ref(false);
@@ -78,9 +79,9 @@ async function copyCoordinates() {
     </div>
 
     <footer class="sheet-actions">
-      <button type="button" class="btn btn-primary btn-sm" disabled>
+      <button type="button" class="btn btn-primary btn-sm" @click="emit('route')">
         <Navigation :size="15" />
-        <span>{{ fr.placeSheet.routingSoon }}</span>
+        <span>{{ fr.placeSheet.calculateRoute }}</span>
       </button>
       <button type="button" class="btn btn-secondary btn-sm" @click="emit('close')">
         <Trash2 :size="15" />

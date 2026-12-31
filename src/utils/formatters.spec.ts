@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { formatCoordinates, formatPlaceType } from './formatters';
+import { fr } from '@/i18n/fr';
+import {
+  formatCoordinates,
+  formatDistance,
+  formatDuration,
+  formatEta,
+  formatPlaceType,
+} from './formatters';
 
 describe('formatters', () => {
   it('formate les coordonnées à 5 décimales', () => {
@@ -17,5 +24,54 @@ describe('formatters', () => {
     expect(formatPlaceType(null)).toBeNull();
     expect(formatPlaceType('')).toBeNull();
     expect(formatPlaceType('unknown_osm_value')).toBeNull();
+  });
+
+  it('formate les distances en mètres puis en kilomètres avec virgule', () => {
+    expect(formatDistance(0)).toBe('0 m');
+    expect(formatDistance(850)).toBe('850 m');
+    expect(formatDistance(942.4)).toBe('942 m');
+    expect(formatDistance(999.6)).toBe('1 km');
+    expect(formatDistance(1000)).toBe('1 km');
+    expect(formatDistance(6222)).toBe('6,2 km');
+    expect(formatDistance(17407)).toBe('17,4 km');
+    expect(formatDistance(123456)).toBe('123,5 km');
+  });
+
+  it('retourne un tiret pour une distance invalide', () => {
+    expect(formatDistance(-1)).toBe(fr.routing.unavailableValue);
+    expect(formatDistance(Number.NaN)).toBe(fr.routing.unavailableValue);
+    expect(formatDistance(Number.POSITIVE_INFINITY)).toBe(fr.routing.unavailableValue);
+  });
+
+  it('formate les durées en minutes ou en heures et minutes', () => {
+    expect(formatDuration(0)).toBe('1 min');
+    expect(formatDuration(30)).toBe('1 min');
+    expect(formatDuration(89)).toBe('1 min');
+    expect(formatDuration(90)).toBe('2 min');
+    expect(formatDuration(1565)).toBe('26 min');
+    expect(formatDuration(3600)).toBe('1 h');
+    expect(formatDuration(3900)).toBe('1 h 05 min');
+    expect(formatDuration(5400)).toBe('1 h 30 min');
+    expect(formatDuration(86400)).toBe('24 h');
+  });
+
+  it('retourne un tiret pour une durée invalide', () => {
+    expect(formatDuration(-10)).toBe(fr.routing.unavailableValue);
+    expect(formatDuration(Number.NaN)).toBe(fr.routing.unavailableValue);
+  });
+
+  it('calcule l’heure d’arrivée estimée au format HH:MM', () => {
+    const departure = new Date(2026, 0, 1, 12, 0, 0);
+    expect(formatEta(1565, departure)).toBe('12:26');
+    expect(formatEta(3600, departure)).toBe('13:00');
+    expect(formatEta(0, departure)).toBe('12:00');
+    expect(formatEta(3600, new Date(2026, 0, 1, 23, 30, 0))).toBe('00:30');
+  });
+
+  it('retourne un tiret pour une ETA invalide', () => {
+    const departure = new Date(2026, 0, 1, 12, 0, 0);
+    expect(formatEta(-1, departure)).toBe(fr.routing.unavailableValue);
+    expect(formatEta(120, new Date('invalid'))).toBe(fr.routing.unavailableValue);
+    expect(formatEta(Number.NaN, departure)).toBe(fr.routing.unavailableValue);
   });
 });
