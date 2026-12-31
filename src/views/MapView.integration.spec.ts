@@ -3,9 +3,15 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { IonicVue } from '@ionic/vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { fr } from '@/i18n/fr';
-import type { GeocodingPlace, GeolocationOutcome } from '@/types/geo';
-import type { RouteOption } from '@/types/routing';
+import type {
+  GeocodingPlace,
+  GeolocationOutcome,
+  GeolocationSample,
+  GeolocationWatchError,
+} from '@/types/geo';
+import type { RouteOption, RouteStep } from '@/types/routing';
 import { GeocodingApiError } from '@/services/geocoding';
+import { createNavigationStorage } from '@/services/navigationStorage';
 import { RoutingApiError } from '@/services/routing';
 import { useMapState } from '@/composables/useMapState';
 import MapView from './MapView.vue';
@@ -16,10 +22,17 @@ const mockZoomOut = vi.fn();
 const mockResetNorth = vi.fn();
 const mockReloadStyle = vi.fn();
 const mockResize = vi.fn();
+const mockRecenterNavigation = vi.fn();
 
 const mockSearch = vi.fn();
 const mockGetCurrentPosition = vi.fn<() => Promise<GeolocationOutcome>>();
 const mockCalculateRoute = vi.fn();
+const mockWatchPosition = vi.fn();
+const mockWatchRemove = vi.fn();
+const mockVoiceSpeak = vi.fn();
+const mockVoiceCancel = vi.fn();
+const mockWakeAcquire = vi.fn();
+const mockWakeRelease = vi.fn();
 
 vi.mock('@/components/map/MapCanvas.vue', () => ({
   default: {
@@ -33,8 +46,14 @@ vi.mock('@/components/map/MapCanvas.vue', () => ({
       'selectedRouteId',
       'routeOriginMode',
       'routePaddingBottom',
+      'routePaddingRight',
+      'navigationActive',
+      'navigationPosition',
+      'navigationHeading',
+      'navigationSpeedMetersPerSecond',
+      'navigationPadding',
     ],
-    emits: ['statusChange', 'viewportChange', 'bearingChange'],
+    emits: ['statusChange', 'viewportChange', 'bearingChange', 'navigationFollowChange'],
     template: '<div class="stub-map-canvas" />',
     setup(_props: unknown, { expose }: { expose: (exposed: Record<string, unknown>) => void }) {
       expose({
@@ -44,6 +63,7 @@ vi.mock('@/components/map/MapCanvas.vue', () => ({
         resetNorth: mockResetNorth,
         reloadStyle: mockReloadStyle,
         resize: mockResize,
+        recenterNavigation: mockRecenterNavigation,
       });
     },
   },
@@ -72,6 +92,24 @@ vi.mock('@/services/routing', async () => {
 vi.mock('@/services/geolocation', () => ({
   createGeolocationAdapter: () => ({
     getCurrentPosition: mockGetCurrentPosition,
+    watchPosition: mockWatchPosition,
+  }),
+}));
+
+vi.mock('@/services/voiceGuidance', () => ({
+  createVoiceGuidance: () => ({
+    supported: true,
+    speak: mockVoiceSpeak,
+    cancel: mockVoiceCancel,
+  }),
+}));
+
+vi.mock('@/services/screenWakeLock', () => ({
+  createScreenWakeLock: () => ({
+    supported: true,
+    acquire: mockWakeAcquire,
+    release: mockWakeRelease,
+    dispose: vi.fn(),
   }),
 }));
 
@@ -107,6 +145,35 @@ const alternateRoute: RouteOption = {
   ],
 };
 
+const limitedStep: RouteStep = {
+  index: 0,
+  instruction: 'Continuez tout droit en direction de Lyon',
+  verbalInstruction: 'Continuez tout droit en direction de Lyon',
+  distanceMeters: 17407,
+  durationSeconds: 1565,
+  geometryIndex: 0,
+  endGeometryIndex: 1,
+  streetNames: [],
+  maneuverType: 1,
+  roundaboutExitCount: null,
+  lanes: [],
+  speedLimitKmh: 50,
+};
+
+const limitedRoute: RouteOption = {
+  ...primaryRoute,
+  id: 'limited',
+  steps: [limitedStep],
+};
+
+function pointOnPrimaryRoute(fraction: number) {
+  const start = primaryRoute.geometry[0];
+  return {
+    lat: start.lat + (lyon.lat - start.lat) * fraction,
+    lon: start.lon + (lyon.lon - start.lon) * fraction,
+  };
+}
+
 function mountMapView() {
   const router = createRouter({
     history: createMemoryHistory(),
@@ -131,15 +198,18 @@ describe('MapView (intégration)', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
+    window.localStorage.clear();
     const state = useMapState();
     state.setMapStatus('ready');
     state.setGpsState('idle');
     state.setNetworkOnline(true);
     state.setSelectedPlace(null);
     state.setUserLocation(null);
+    mockWatchPosition.mockImplementation(() => ({ remove: mockWatchRemove }));
   });
 
   afterEach(() => {
+    window.localStorage.clear();
     vi.useRealTimers();
   });
 
@@ -415,6 +485,339 @@ describe('MapView (intégration)', () => {
     await vi.advanceTimersByTimeAsync(350);
     await flushPromises();
     expect(wrapper.text()).toContain(fr.search.errorServer);
+  });
+
+  it('bascule le trafic dans le panneau et transmet traffic selon le profil', async () => {
+    mockSearch.mockResolvedValue([lyon]);
+    mockCalculateRoute.mockResolvedValue([primaryRoute, alternateRoute]);
+    const wrapper = mountMapView();
+
+    await selectLyon(wrapper);
+    await wrapper.find('.place-sheet .btn-primary').trigger('click');
+    await flushPromises();
+    await wrapper.find('.route-origin-btn').trigger('click');
+    await flushPromises();
+
+    expect(mockCalculateRoute).toHaveBeenCalledTimes(1);
+    expect(mockCalculateRoute.mock.calls[0][0].traffic).toBe(false);
+    expect(wrapper.find('.route-traffic-btn').attributes('aria-pressed')).toBe('false');
+
+    await wrapper.find('.route-traffic-btn').trigger('click');
+    await flushPromises();
+    expect(mockCalculateRoute).toHaveBeenCalledTimes(2);
+    expect(mockCalculateRoute.mock.calls[1][0].traffic).toBe(true);
+    expect(wrapper.find('.route-traffic-btn').attributes('aria-pressed')).toBe('true');
+
+    await wrapper.findAll('.route-profile-btn')[3].trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.route-traffic-btn').exists()).toBe(false);
+    expect(mockCalculateRoute.mock.calls[2][0]).toMatchObject({
+      profile: 'pedestrian',
+      traffic: false,
+    });
+  });
+
+  async function startNavigation(
+    wrapper: VueWrapper,
+    routes: RouteOption[] = [primaryRoute, alternateRoute],
+  ) {
+    mockSearch.mockResolvedValue([lyon]);
+    mockCalculateRoute.mockResolvedValue(routes);
+    await selectLyon(wrapper);
+    await wrapper.find('.place-sheet .btn-primary').trigger('click');
+    await flushPromises();
+    await wrapper.find('.route-origin-btn').trigger('click');
+    await flushPromises();
+    await wrapper.find('.route-start-btn').trigger('click');
+    await flushPromises();
+  }
+
+  it('démarre la navigation, masque les overlays, suit la progression et s’arrête à l’arrivée', async () => {
+    const wrapper = mountMapView();
+    expect(mockWatchPosition).not.toHaveBeenCalled();
+
+    await startNavigation(wrapper);
+    const mapStub = wrapper.findComponent({ name: 'MapCanvas' });
+
+    expect(mockWatchPosition).toHaveBeenCalledTimes(1);
+    expect(mockWakeAcquire).toHaveBeenCalledTimes(1);
+    expect(mockWakeRelease).not.toHaveBeenCalled();
+    expect(mapStub.props('navigationActive')).toBe(true);
+    expect(mapStub.props('routes')).toEqual([primaryRoute]);
+    expect(mapStub.props('selectedRouteId')).toBe('primary');
+    expect(mapStub.props('routeOriginMode')).toBe('user');
+    expect(wrapper.find('.top-hud').exists()).toBe(false);
+    expect(wrapper.find('.map-dock').exists()).toBe(false);
+    expect(wrapper.find('.place-anchor').exists()).toBe(false);
+    expect(wrapper.find('.route-planner').exists()).toBe(false);
+    expect(wrapper.find('.nav-instruction-anchor').exists()).toBe(true);
+    expect(wrapper.find('.nav-panel-anchor').exists()).toBe(true);
+    expect(wrapper.find('.nav-panel').text()).toContain('Lyon');
+    expect(wrapper.find('.nav-panel').text()).toContain(fr.navigation.destinationLabel);
+    expect(mockVoiceSpeak).toHaveBeenCalledWith(fr.navigation.fallbackVerbalInstruction, {
+      interrupt: true,
+    });
+
+    const onSample = mockWatchPosition.mock.calls[0][0] as (sample: GeolocationSample) => void;
+    onSample({ lat: 45.78, lon: 4.84, accuracy: 5, heading: 90, speed: 10, timestamp: 1 });
+    await flushPromises();
+
+    expect(mapStub.props('navigationPosition')).toEqual({ lat: 45.78, lon: 4.84 });
+    expect(mapStub.props('navigationHeading')).toBe(90);
+    expect(wrapper.find('.nav-speed').text()).toBe('36 km/h');
+    expect(wrapper.find('.nav-arrived').exists()).toBe(false);
+
+    await wrapper.find('.nav-voice-btn').trigger('click');
+    expect(mockVoiceCancel).toHaveBeenCalled();
+
+    // ~2,5 km en ~7 s : déplacement cohérent (~356 m/s) accepté par le filtre anti-saut.
+    onSample({ lat: lyon.lat, lon: lyon.lon, accuracy: 5, heading: 0, speed: 0, timestamp: 7000 });
+    await flushPromises();
+    expect(wrapper.find('.nav-arrived').exists()).toBe(true);
+    expect(wrapper.find('.nav-arrived').text()).toContain(fr.navigation.arrivedTitle);
+    expect(mockWatchRemove).toHaveBeenCalledTimes(1);
+    expect(mockWakeRelease).toHaveBeenCalledTimes(1);
+
+    await wrapper.find('.nav-finish-btn').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.nav-instruction-anchor').exists()).toBe(false);
+    expect(wrapper.find('.nav-panel-anchor').exists()).toBe(false);
+    expect(mapStub.props('navigationActive')).toBe(false);
+    expect(wrapper.find('.top-hud').exists()).toBe(true);
+    expect(wrapper.find('.place-anchor').exists()).toBe(true);
+    expect(wrapper.find('.route-planner').exists()).toBe(true);
+  });
+
+  it('affiche le bouton Recentrer quand le suivi est suspendu puis recentre et masque le bouton', async () => {
+    const wrapper = mountMapView();
+    await startNavigation(wrapper);
+    const mapStub = wrapper.findComponent({ name: 'MapCanvas' });
+
+    expect(wrapper.find('.nav-recenter-anchor').exists()).toBe(false);
+
+    mapStub.vm.$emit('navigationFollowChange', false);
+    await flushPromises();
+    const button = wrapper.find('.nav-recenter-btn');
+    expect(button.exists()).toBe(true);
+    expect(button.text()).toContain(fr.navigation.recenter);
+    expect(button.attributes('aria-label')).toBe(fr.navigation.recenterAriaLabel);
+
+    await button.trigger('click');
+    await flushPromises();
+    expect(mockRecenterNavigation).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('.nav-recenter-anchor').exists()).toBe(false);
+
+    // Un redémarrage de navigation réinitialise le suivi.
+    mapStub.vm.$emit('navigationFollowChange', false);
+    await flushPromises();
+    expect(wrapper.find('.nav-recenter-btn').exists()).toBe(true);
+    await wrapper.find('.nav-stop-btn').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.nav-recenter-btn').exists()).toBe(false);
+  });
+
+  it('recalcule automatiquement hors itinéraire et affiche le nouvel itinéraire', async () => {
+    const wrapper = mountMapView();
+    await startNavigation(wrapper);
+    expect(mockCalculateRoute).toHaveBeenCalledTimes(1);
+
+    const rerouted: RouteOption = {
+      ...primaryRoute,
+      id: 'rerouted',
+      geometry: [
+        { lat: 45.775, lon: 4.845 },
+        { lat: lyon.lat, lon: lyon.lon },
+      ],
+    };
+    mockCalculateRoute.mockResolvedValueOnce([rerouted]);
+
+    const onSample = mockWatchPosition.mock.calls[0][0] as (sample: GeolocationSample) => void;
+    const far = { lat: 45.79, lon: 4.87 };
+    onSample({ ...far, accuracy: 5, heading: 0, speed: 10, timestamp: 1 });
+    expect(mockCalculateRoute).toHaveBeenCalledTimes(1);
+
+    onSample({ ...far, lat: far.lat + 0.0001, accuracy: 5, heading: 0, speed: 10, timestamp: 2 });
+    await flushPromises();
+
+    expect(mockCalculateRoute).toHaveBeenCalledTimes(2);
+    expect(mockCalculateRoute.mock.calls[1][0]).toMatchObject({
+      from: { lat: far.lat + 0.0001, lon: far.lon },
+      to: { lat: lyon.lat, lon: lyon.lon },
+      profile: 'car',
+      alternatives: 0,
+      traffic: false,
+    });
+    expect(wrapper.findComponent({ name: 'MapCanvas' }).props('routes')).toEqual([rerouted]);
+    expect(wrapper.find('.nav-notice-info').text()).toContain(fr.navigation.rerouted);
+    expect(mockVoiceSpeak).toHaveBeenCalledWith(
+      expect.stringContaining(fr.navigation.voice.rerouted),
+      { interrupt: true },
+    );
+  });
+
+  it('affiche le refus GPS pendant la navigation et permet de réessayer', async () => {
+    const wrapper = mountMapView();
+    await startNavigation(wrapper);
+
+    const onError = mockWatchPosition.mock.calls[0][1] as (error: GeolocationWatchError) => void;
+    onError('denied');
+    await flushPromises();
+
+    expect(wrapper.find('.nav-gps-error').text()).toContain(fr.navigation.gpsDenied);
+    await wrapper.find('.nav-retry-gps-btn').trigger('click');
+    expect(mockWatchPosition).toHaveBeenCalledTimes(2);
+    expect(mockWatchRemove).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('.nav-gps-error').exists()).toBe(false);
+    expect(wrapper.find('.nav-panel').text()).toContain(fr.navigation.stop);
+  });
+
+  it('restaure la navigation et le contexte de routage après un rafraîchissement de page', async () => {
+    const storage = createNavigationStorage({ throttleMs: 0 });
+    storage.save(
+      {
+        status: 'navigating',
+        route: limitedRoute,
+        destination: {
+          id: 'photon:N:1',
+          label: 'Lyon',
+          subtitle: 'Auvergne-Rhône-Alpes, France',
+          coords: { lat: lyon.lat, lon: lyon.lon },
+        },
+        context: {
+          profile: 'motorcycle',
+          avoid: { avoidHighways: true, avoidTolls: false, avoidFerries: false },
+          traffic: true,
+        },
+        position: { lat: 45.78, lon: 4.84 },
+        heading: 120,
+        speedMetersPerSecond: 15,
+        accuracyMeters: 6,
+        voiceEnabled: false,
+        rerouteCount: 0,
+      },
+      Date.now(),
+    );
+
+    const wrapper = mountMapView();
+    await flushPromises();
+    const mapStub = wrapper.findComponent({ name: 'MapCanvas' });
+
+    expect(mockWatchPosition).toHaveBeenCalledTimes(1);
+    expect(mockWakeAcquire).toHaveBeenCalledTimes(1);
+    expect(mapStub.props('navigationActive')).toBe(true);
+    expect(mapStub.props('navigationPosition')).toEqual({ lat: 45.78, lon: 4.84 });
+    expect(mapStub.props('navigationHeading')).toBe(120);
+    expect(mapStub.props('navigationSpeedMetersPerSecond')).toBe(15);
+    const displayedRoutes = mapStub.props('routes') as RouteOption[];
+    expect(displayedRoutes).toHaveLength(1);
+    expect(displayedRoutes[0].id).toBe('limited');
+    expect(displayedRoutes[0].steps?.[0].speedLimitKmh).toBe(50);
+    expect(mapStub.props('selectedRouteId')).toBe('limited');
+    expect(wrapper.find('.top-hud').exists()).toBe(false);
+    expect(wrapper.find('.nav-panel').text()).toContain('Lyon');
+    expect(wrapper.find('.nav-instruction-anchor').exists()).toBe(true);
+    expect(wrapper.find('.nav-voice-btn').attributes('aria-pressed')).toBe('false');
+
+    // Le contexte restauré (profil moto, évitement autoroutes, trafic) est réappliqué
+    // au planificateur et transmis au recalcul automatique.
+    mockCalculateRoute.mockResolvedValue([limitedRoute]);
+    const onSample = mockWatchPosition.mock.calls[0][0] as (sample: GeolocationSample) => void;
+    const base = Date.now();
+    const far = { lat: 45.79, lon: 4.87 };
+    onSample({ ...far, accuracy: 5, heading: 0, speed: 10, timestamp: base });
+    onSample({ ...far, accuracy: 5, heading: 0, speed: 10, timestamp: base + 1000 });
+    await flushPromises();
+
+    expect(mockCalculateRoute).toHaveBeenCalledTimes(1);
+    expect(mockCalculateRoute.mock.calls[0][0]).toMatchObject({
+      from: far,
+      to: { lat: lyon.lat, lon: lyon.lon },
+      profile: 'motorcycle',
+      alternatives: 0,
+      avoid: { avoidHighways: true, avoidTolls: false, avoidFerries: false },
+      traffic: true,
+    });
+    wrapper.unmount();
+  });
+
+  it('affiche la limitation de vitesse et l’alerte de survitesse pendant le guidage', async () => {
+    const wrapper = mountMapView();
+    await startNavigation(wrapper, [limitedRoute, alternateRoute]);
+    const onSample = mockWatchPosition.mock.calls[0][0] as (sample: GeolocationSample) => void;
+    const base = Date.now();
+
+    onSample({
+      ...primaryRoute.geometry[0],
+      accuracy: 5,
+      heading: 90,
+      speed: 10,
+      timestamp: base,
+    });
+    await flushPromises();
+    expect(wrapper.find('.nav-speed-limit').text()).toContain(
+      `${fr.navigation.speedLimitShort} 50 ${fr.navigation.speedUnit}`,
+    );
+    expect(wrapper.find('.nav-speed-limit').classes()).not.toContain('nav-speed-limit--exceeded');
+    expect(wrapper.find('.nav-overspeed').exists()).toBe(false);
+
+    // 72 km/h pour une limite de 50 km/h : alerte de survitesse.
+    onSample({
+      ...pointOnPrimaryRoute(0.05),
+      accuracy: 5,
+      heading: 200,
+      speed: 20,
+      timestamp: base + 1000,
+    });
+    await flushPromises();
+    expect(wrapper.find('.nav-speed').text()).toBe('72 km/h');
+    expect(wrapper.find('.nav-speed-limit').classes()).toContain('nav-speed-limit--exceeded');
+    const alert = wrapper.find('.nav-overspeed');
+    expect(alert.exists()).toBe(true);
+    expect(alert.attributes('role')).toBe('alert');
+    expect(alert.text()).toBe(
+      fr.navigation.overspeedWarning.replace('{speed}', '72').replace('{limit}', '50'),
+    );
+
+    // 54 km/h : dans la tolérance de 5 km/h, l'alerte disparaît.
+    onSample({
+      ...pointOnPrimaryRoute(0.06),
+      accuracy: 5,
+      heading: 200,
+      speed: 15,
+      timestamp: base + 2000,
+    });
+    await flushPromises();
+    expect(wrapper.find('.nav-speed').text()).toBe('54 km/h');
+    expect(wrapper.find('.nav-overspeed').exists()).toBe(false);
+    expect(wrapper.find('.nav-speed-limit').classes()).not.toContain('nav-speed-limit--exceeded');
+    wrapper.unmount();
+  });
+
+  it('affiche le signal GPS obsolète pendant la navigation puis le masque au relevé suivant', async () => {
+    const wrapper = mountMapView();
+    await startNavigation(wrapper);
+
+    await vi.advanceTimersByTimeAsync(11_999);
+    await flushPromises();
+    expect(wrapper.find('.nav-gps-stale').exists()).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await flushPromises();
+    expect(wrapper.find('.nav-gps-stale').text()).toContain(fr.navigation.gpsStale);
+    expect(wrapper.find('.nav-notice-info').exists()).toBe(false);
+
+    const onSample = mockWatchPosition.mock.calls[0][0] as (sample: GeolocationSample) => void;
+    onSample({
+      ...primaryRoute.geometry[0],
+      accuracy: 5,
+      heading: 90,
+      speed: 10,
+      timestamp: Date.now(),
+    });
+    await flushPromises();
+    expect(wrapper.find('.nav-gps-stale').exists()).toBe(false);
+    expect(wrapper.find('.nav-speed').text()).toBe('36 km/h');
+    wrapper.unmount();
   });
 
   it('relie les contrôles zoom et boussole au composant carte', async () => {

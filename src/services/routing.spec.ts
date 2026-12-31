@@ -37,7 +37,7 @@ describe('createRoutingClient', () => {
       signal: controller.signal,
     });
 
-    expect(routes).toEqual([routeFixture]);
+    expect(routes).toEqual([{ ...routeFixture, steps: [] }]);
     expect(fakeFetch).toHaveBeenCalledTimes(1);
     const calledUrl = new URL(fakeFetch.mock.calls[0][0]);
     expect(calledUrl.pathname).toBe('/routing/route');
@@ -50,6 +50,7 @@ describe('createRoutingClient', () => {
     expect(calledUrl.searchParams.get('avoidHighways')).toBe('true');
     expect(calledUrl.searchParams.get('avoidTolls')).toBe('false');
     expect(calledUrl.searchParams.get('avoidFerries')).toBe('true');
+    expect(calledUrl.searchParams.get('traffic')).toBe('false');
     expect(fakeFetch.mock.calls[0][1]).toMatchObject({
       method: 'GET',
       headers: { Accept: 'application/json' },
@@ -73,6 +74,161 @@ describe('createRoutingClient', () => {
     expect(calledUrl.searchParams.get('avoidHighways')).toBe('false');
     expect(calledUrl.searchParams.get('avoidTolls')).toBe('false');
     expect(calledUrl.searchParams.get('avoidFerries')).toBe('false');
+    expect(calledUrl.searchParams.get('traffic')).toBe('false');
+  });
+
+  it('transmet traffic=true dans l’URL de routage', async () => {
+    const fakeFetch = vi.fn().mockResolvedValue(jsonResponse({ routes: [routeFixture] }));
+    const client = createRoutingClient('http://localhost:3000', fakeFetch);
+
+    await client.calculateRoute({
+      from: { lat: 45.764, lon: 4.8357 },
+      to: { lat: 45.75781, lon: 4.83201 },
+      profile: 'car',
+      traffic: true,
+    });
+
+    const calledUrl = new URL(fakeFetch.mock.calls[0][0]);
+    expect(calledUrl.searchParams.get('traffic')).toBe('true');
+    expect(calledUrl.searchParams.get('profile')).toBe('car');
+  });
+
+  it('normalise défensivement les étapes et les voies, en ignorant les entrées malformées', async () => {
+    const rawRoutes = [
+      {
+        ...routeFixture,
+        steps: [
+          {
+            instruction: ' Tournez à droite ',
+            verbalInstruction: '   ',
+            distanceMeters: 120.6,
+            durationSeconds: 15.2,
+            geometryIndex: 1,
+            endGeometryIndex: 5,
+            streetNames: ['Rue X', ' ', 3],
+            maneuverType: 10,
+            roundaboutExitCount: null,
+            speedLimitKmh: 50,
+            lanes: [
+              { directions: ['straight', ' '], valid: true, active: false },
+              { directions: [], valid: true },
+              { directions: ['left'], valid: 'yes', active: 1 },
+              null,
+            ],
+          },
+          null,
+          { instruction: '  ' },
+          {
+            instruction: 'Continuez',
+            distanceMeters: -5,
+            durationSeconds: 'bad',
+            geometryIndex: 0,
+            endGeometryIndex: 1,
+            streetNames: 'Rue Y',
+            maneuverType: 1.5,
+            roundaboutExitCount: -2,
+            speedLimitKmh: 900,
+            lanes: 'bad',
+          },
+        ],
+      },
+    ];
+    const fakeFetch = vi.fn().mockResolvedValue(jsonResponse({ routes: rawRoutes }));
+    const client = createRoutingClient('http://localhost:3000', fakeFetch);
+
+    const routes = await client.calculateRoute({
+      from: { lat: 45.764, lon: 4.8357 },
+      to: { lat: 45.75781, lon: 4.83201 },
+      profile: 'car',
+    });
+
+    expect(routes[0].steps).toEqual([
+      {
+        index: 0,
+        instruction: 'Tournez à droite',
+        verbalInstruction: 'Tournez à droite',
+        distanceMeters: 121,
+        durationSeconds: 15,
+        geometryIndex: 1,
+        endGeometryIndex: 1,
+        streetNames: ['Rue X'],
+        maneuverType: 10,
+        roundaboutExitCount: null,
+        speedLimitKmh: 50,
+        lanes: [
+          { directions: ['straight'], valid: true, active: false },
+          { directions: ['left'], valid: false, active: false },
+        ],
+      },
+      {
+        index: 1,
+        instruction: 'Continuez',
+        verbalInstruction: 'Continuez',
+        distanceMeters: 0,
+        durationSeconds: 0,
+        geometryIndex: 0,
+        endGeometryIndex: 1,
+        streetNames: [],
+        maneuverType: 0,
+        roundaboutExitCount: null,
+        speedLimitKmh: null,
+        lanes: [],
+      },
+    ]);
+  });
+
+  it('normalise speedLimitKmh de façon défensive (arrondi, bornage, types invalides)', async () => {
+    const rawRoutes = [
+      {
+        ...routeFixture,
+        steps: [
+          { instruction: 'A', speedLimitKmh: 49.6 },
+          { instruction: 'B', speedLimitKmh: 0 },
+          { instruction: 'C', speedLimitKmh: -10 },
+          { instruction: 'D', speedLimitKmh: 301 },
+          { instruction: 'E', speedLimitKmh: '50' },
+          { instruction: 'F', speedLimitKmh: Number.NaN },
+          { instruction: 'G', speedLimitKmh: Number.POSITIVE_INFINITY },
+          { instruction: 'H' },
+        ],
+      },
+    ];
+    const client = createRoutingClient(
+      'http://localhost:3000',
+      vi.fn().mockResolvedValue(jsonResponse({ routes: rawRoutes })),
+    );
+
+    const routes = await client.calculateRoute({
+      from: { lat: 45.764, lon: 4.8357 },
+      to: { lat: 45.75781, lon: 4.83201 },
+      profile: 'car',
+    });
+
+    expect(routes[0].steps?.map(step => step.speedLimitKmh)).toEqual([
+      50,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ]);
+  });
+
+  it('retombe sur steps: [] quand les étapes ne sont pas un tableau exploitable', async () => {
+    const fakeFetch = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ routes: [{ ...routeFixture, steps: 'invalide' }] }));
+    const client = createRoutingClient('http://localhost:3000', fakeFetch);
+
+    const routes = await client.calculateRoute({
+      from: { lat: 45.764, lon: 4.8357 },
+      to: { lat: 45.75781, lon: 4.83201 },
+      profile: 'car',
+    });
+
+    expect(routes[0].steps).toEqual([]);
   });
 
   it('mappe 422 en erreur no-route avec le message français', async () => {

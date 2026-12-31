@@ -42,6 +42,18 @@ export function formatDuration(seconds: number): string {
   return `${hours} h ${String(minutes).padStart(2, '0')} min`;
 }
 
+export function formatSpeedKmh(speedMetersPerSecond: number | null | undefined): string {
+  if (
+    typeof speedMetersPerSecond !== 'number' ||
+    !Number.isFinite(speedMetersPerSecond) ||
+    speedMetersPerSecond < 0
+  ) {
+    return fr.routing.unavailableValue;
+  }
+  const kmh = Math.round(speedMetersPerSecond * 3.6);
+  return `${kmh} ${fr.navigation.speedUnit}`;
+}
+
 export function formatEta(durationSeconds: number, departure: Date = new Date()): string {
   if (
     !Number.isFinite(durationSeconds) ||

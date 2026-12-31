@@ -1,0 +1,480 @@
+import { describe, expect, it } from 'vitest';
+import { fr } from '@/i18n/fr';
+import type { MapCoords } from '@/types/geo';
+import type { RouteStep } from '@/types/routing';
+import {
+  bearingDegrees,
+  buildStartInstruction,
+  buildVoiceInstructionText,
+  computeCumulativeDistances,
+  computeNavigationState,
+  createVoiceAnnouncementState,
+  deriveGpsSpeedMetersPerSecond,
+  formatSpokenDistance,
+  haversineDistanceMeters,
+  isGpsSampleOutOfOrder,
+  isGpsSampleStaleByAge,
+  isOverspeeding,
+  isPlausibleGpsMove,
+  normalizeBearing,
+  projectOnRoute,
+  resolveNavigationSteps,
+  sanitizeGpsAccuracyMeters,
+  sanitizeGpsSpeedMetersPerSecond,
+  selectVoiceAnnouncement,
+  stripDistancePrefix,
+  type NavigationState,
+  type VoiceAnnouncementState,
+} from './navigation';
+
+const A: MapCoords = { lat: 45.76, lon: 4.83 };
+const B: MapCoords = { lat: 45.765, lon: 4.83 };
+const C: MapCoords = { lat: 45.765, lon: 4.84 };
+
+const step0: RouteStep = {
+  index: 0,
+  instruction: 'Conduisez vers le nord',
+  verbalInstruction: 'Conduisez vers le nord',
+  distanceMeters: 556,
+  durationSeconds: 60,
+  geometryIndex: 0,
+  endGeometryIndex: 1,
+  streetNames: [],
+  maneuverType: 1,
+  roundaboutExitCount: null,
+  lanes: [],
+};
+
+const step1: RouteStep = {
+  index: 1,
+  instruction: 'Tournez à droite dans Rue X',
+  verbalInstruction: 'Tournez à droite dans Rue X',
+  distanceMeters: 782,
+  durationSeconds: 90,
+  geometryIndex: 1,
+  endGeometryIndex: 2,
+  streetNames: ['Rue X'],
+  maneuverType: 10,
+  roundaboutExitCount: null,
+  lanes: [{ directions: ['right'], valid: true, active: true }],
+};
+
+const route = {
+  geometry: [A, B, C],
+  distanceMeters: 1338,
+  durationSeconds: 150,
+  steps: [step0, step1],
+};
+
+const AB = haversineDistanceMeters(A, B);
+const BC = haversineDistanceMeters(B, C);
+const ABC = AB + BC;
+
+describe('géométrie de navigation', () => {
+  it('calcule les distances haversine et retourne 0 pour des entrées invalides', () => {
+    expect(haversineDistanceMeters(A, A)).toBe(0);
+    expect(haversineDistanceMeters(A, { lat: 45.761, lon: 4.83 })).toBeCloseTo(111.19, 0);
+    expect(haversineDistanceMeters({ lat: 45.76, lon: 4.83 }, { lat: 45.76, lon: 4.831 })).toBeCloseTo(
+      77.7,
+      0,
+    );
+    expect(haversineDistanceMeters({ lat: 999, lon: 0 }, B)).toBe(0);
+  });
+
+  it('calcule un cap normalisé dans [0, 360[', () => {
+    expect(bearingDegrees(A, B)).toBeCloseTo(0, 4);
+    expect(bearingDegrees(B, C)).toBeCloseTo(90, 0);
+    expect(bearingDegrees(B, A)).toBeCloseTo(180, 3);
+    expect(bearingDegrees(C, B)).toBeCloseTo(270, 0);
+    expect(bearingDegrees(A, A)).toBe(0);
+    expect(normalizeBearing(-10)).toBe(350);
+    expect(normalizeBearing(370)).toBe(10);
+    expect(normalizeBearing(Number.NaN)).toBe(0);
+  });
+
+  it('calcule les distances cumulées le long de la polyligne', () => {
+    const cumulative = computeCumulativeDistances([A, B, C]);
+    expect(cumulative).toHaveLength(3);
+    expect(cumulative[0]).toBe(0);
+    expect(cumulative[1]).toBeCloseTo(AB, 2);
+    expect(cumulative[2]).toBeCloseTo(ABC, 2);
+    expect(computeCumulativeDistances([])).toEqual([]);
+  });
+
+  it('projette un point sur le segment le plus proche', () => {
+    const mid = { lat: A.lat + (B.lat - A.lat) * 0.5, lon: A.lon };
+    const projection = projectOnRoute(mid, [A, B, C]);
+    expect(projection).not.toBeNull();
+    expect(projection!.distanceMeters).toBeLessThan(0.01);
+    expect(projection!.progressMeters).toBeCloseTo(AB / 2, 1);
+    expect(projection!.geometryIndex).toBe(1);
+    expect(projection!.point.lat).toBeCloseTo(mid.lat, 6);
+    expect(projection!.point.lon).toBeCloseTo(A.lon, 6);
+
+    const eastOffset = projectOnRoute({ lat: mid.lat, lon: A.lon + 0.0001 }, [A, B, C]);
+    expect(eastOffset!.distanceMeters).toBeGreaterThan(5);
+    expect(eastOffset!.distanceMeters).toBeLessThan(12);
+
+    const beyondEnd = projectOnRoute({ lat: C.lat, lon: C.lon + 0.001 }, [A, B, C]);
+    expect(beyondEnd!.progressMeters).toBeCloseTo(ABC, 1);
+    expect(beyondEnd!.distanceMeters).toBeGreaterThan(50);
+  });
+
+  it('gère les géométries et points invalides sans exception', () => {
+    expect(projectOnRoute(A, [])).toBeNull();
+    expect(projectOnRoute({ lat: 999, lon: 0 }, [A, B])).toBeNull();
+    const single = projectOnRoute(A, [A]);
+    expect(single).toMatchObject({ distanceMeters: 0, progressMeters: 0, geometryIndex: 0 });
+  });
+});
+
+describe('progression et repli des étapes', () => {
+  it('normalise les étapes, trie par indice géométrique et synthétise une étape de repli', () => {
+    const resolved = resolveNavigationSteps({
+      ...route,
+      steps: [
+        { ...step1, geometryIndex: 2, endGeometryIndex: 9 },
+        { ...step0, index: 7 },
+        { ...step0, instruction: '   ' },
+      ],
+    });
+    expect(resolved).toHaveLength(2);
+    expect(resolved[0].instruction).toBe(step0.instruction);
+    expect(resolved[0].index).toBe(0);
+    expect(resolved[1].instruction).toBe(step1.instruction);
+    expect(resolved[1].index).toBe(1);
+    expect(resolved[1].geometryIndex).toBe(2);
+    expect(resolved[1].endGeometryIndex).toBe(2);
+
+    const fallback = resolveNavigationSteps({ ...route, steps: [] });
+    expect(fallback).toHaveLength(1);
+    expect(fallback[0]).toMatchObject({
+      index: 0,
+      instruction: fr.navigation.fallbackInstruction,
+      geometryIndex: 0,
+      endGeometryIndex: 2,
+      distanceMeters: 1338,
+      durationSeconds: 150,
+      lanes: [],
+    });
+  });
+
+  it('calcule la progression, l’étape courante/suivante et la durée restante', () => {
+    const start = computeNavigationState(route, A);
+    expect(start.hasFix).toBe(true);
+    expect(start.progressMeters).toBeCloseTo(0, 1);
+    expect(start.remainingMeters).toBeCloseTo(ABC, 1);
+    expect(start.progressRatio).toBeCloseTo(0, 3);
+    expect(start.currentStepIndex).toBe(0);
+    expect(start.currentStep?.instruction).toBe(step0.instruction);
+    expect(start.nextStep?.instruction).toBe(step1.instruction);
+    expect(start.distanceToNextStepMeters).toBeCloseTo(AB, 1);
+    expect(start.remainingDurationSeconds).toBe(150);
+    expect(start.offRoute).toBe(false);
+    expect(start.arrived).toBe(false);
+
+    const midFirst = computeNavigationState(route, {
+      lat: (A.lat + B.lat) / 2,
+      lon: A.lon,
+    });
+    expect(midFirst.remainingDurationSeconds).toBeGreaterThanOrEqual(119);
+    expect(midFirst.remainingDurationSeconds).toBeLessThanOrEqual(121);
+    expect(midFirst.currentStepIndex).toBe(0);
+    expect(midFirst.distanceToNextStepMeters).toBeCloseTo(AB / 2, 0);
+
+    const atCorner = computeNavigationState(route, B);
+    expect(atCorner.currentStepIndex).toBe(1);
+    expect(atCorner.currentStep?.instruction).toBe(step1.instruction);
+    expect(atCorner.nextStep).toBeNull();
+    expect(atCorner.distanceToNextStepMeters).toBe(0);
+    expect(atCorner.remainingMeters).toBeCloseTo(BC, 0);
+    expect(atCorner.remainingDurationSeconds).toBe(90);
+    expect(atCorner.progressRatio).toBeGreaterThan(0.38);
+    expect(atCorner.progressRatio).toBeLessThan(0.45);
+  });
+
+  it('détecte la sortie d’itinéraire, l’arrivée et les données invalides', () => {
+    const off = computeNavigationState(route, { lat: 45.76, lon: 4.85 });
+    expect(off.offRoute).toBe(true);
+    expect(off.arrived).toBe(false);
+    expect(off.distanceFromRouteMeters).toBeGreaterThan(45);
+
+    const almostThere = computeNavigationState(route, C);
+    expect(almostThere.arrived).toBe(true);
+    expect(almostThere.remainingMeters).toBeLessThanOrEqual(25);
+
+    const invalid = computeNavigationState(route, { lat: Number.NaN, lon: 4.83 });
+    expect(invalid.hasFix).toBe(false);
+    expect(invalid.steps).toHaveLength(2);
+    expect(invalid.arrived).toBe(false);
+    expect(invalid.offRoute).toBe(false);
+
+    const emptyGeometry = computeNavigationState(
+      { ...route, geometry: [], steps: [] },
+      A,
+    );
+    expect(emptyGeometry.hasFix).toBe(true);
+    expect(emptyGeometry.offRoute).toBe(false);
+    expect(emptyGeometry.arrived).toBe(false);
+    expect(emptyGeometry.nextStep).toBeNull();
+  });
+
+  it('normalise et conserve la limitation de vitesse des étapes', () => {
+    const resolved = resolveNavigationSteps({
+      ...route,
+      steps: [
+        { ...step0, speedLimitKmh: 50 },
+        { ...step1, speedLimitKmh: 400 },
+      ],
+    });
+    expect(resolved.map(step => step.speedLimitKmh)).toEqual([50, null]);
+
+    const fallback = resolveNavigationSteps({ ...route, steps: [] });
+    expect(fallback[0].speedLimitKmh).toBeNull();
+  });
+
+  it('déclare l’arrivée par dépassement dans le corridor prolongeant le dernier segment', () => {
+    const pastC = { lat: C.lat, lon: C.lon + 0.001 };
+    const overshot = computeNavigationState(route, pastC);
+    expect(overshot.arrived).toBe(true);
+    expect(overshot.offRoute).toBe(false);
+    expect(overshot.remainingMeters).toBe(0);
+    expect(overshot.progressMeters).toBeCloseTo(ABC, 1);
+    expect(overshot.progressRatio).toBe(1);
+    expect(overshot.remainingDurationSeconds).toBe(0);
+    expect(overshot.currentStepIndex).toBe(1);
+
+    // Dépassement au-delà de la tolérance (1 km) : plus considéré comme arrivé.
+    const farPast = computeNavigationState(route, { lat: C.lat, lon: C.lon + 0.02 });
+    expect(farPast.arrived).toBe(false);
+    expect(farPast.offRoute).toBe(true);
+
+    // Décalage latéral important : pas dans le corridor.
+    const lateral = computeNavigationState(route, { lat: C.lat + 0.001, lon: C.lon + 0.001 });
+    expect(lateral.arrived).toBe(false);
+
+    const nearLateral = computeNavigationState(route, { lat: C.lat + 0.0002, lon: C.lon + 0.001 });
+    expect(nearLateral.arrived).toBe(true);
+
+    // Tolérance de dépassement configurable.
+    const shortCorridor = computeNavigationState(route, pastC, { arrivalOvershootMeters: 30 });
+    expect(shortCorridor.arrived).toBe(false);
+
+    // À l'arrêt à ~78 m avant la destination, le comportement normal reste inchangé.
+    const beforeEnd = computeNavigationState(route, { lat: C.lat, lon: C.lon - 0.001 });
+    expect(beforeEnd.arrived).toBe(false);
+    expect(beforeEnd.offRoute).toBe(false);
+    expect(beforeEnd.remainingMeters).toBeGreaterThan(0);
+  });
+
+  it('applique un seuil d’arrivée configurable', () => {
+    const position = { lat: A.lat + 0.0002, lon: A.lon };
+    const strict = computeNavigationState(
+      { ...route, geometry: [A], distanceMeters: 30, steps: [] },
+      position,
+      { arrivalThresholdMeters: 5 },
+    );
+    expect(strict.remainingMeters).toBe(30);
+    expect(strict.arrived).toBe(false);
+
+    const nearEnd = computeNavigationState(
+      { ...route, geometry: [A, { lat: A.lat + 0.0002, lon: A.lon }], distanceMeters: 30, steps: [] },
+      position,
+      { arrivalThresholdMeters: 5 },
+    );
+    expect(nearEnd.arrived).toBe(true);
+  });
+});
+
+describe('filtrage GPS et vitesse', () => {
+  it('détecte la survitesse avec une tolérance de 5 km/h', () => {
+    expect(isOverspeeding(10, 50)).toBe(false);
+    expect(isOverspeeding(50 / 3.6, 50)).toBe(false);
+    // 55 km/h pile : dans la tolérance.
+    expect(isOverspeeding(55 / 3.6, 50)).toBe(false);
+    // 55,1 km/h : au-delà de la tolérance.
+    expect(isOverspeeding(55.1 / 3.6, 50)).toBe(true);
+    expect(isOverspeeding(25, null)).toBe(false);
+    expect(isOverspeeding(null, 50)).toBe(false);
+    expect(isOverspeeding(Number.NaN, 50)).toBe(false);
+    expect(isOverspeeding(-5, 50)).toBe(false);
+    expect(isOverspeeding(25, 500)).toBe(false);
+    // Tolérance personnalisée.
+    expect(isOverspeeding(20, 50, 25)).toBe(false);
+    expect(isOverspeeding(20, 50, 10)).toBe(true);
+  });
+
+  it('nettoie les vitesses et précisions GPS invalides ou extrêmes', () => {
+    expect(sanitizeGpsSpeedMetersPerSecond(12.5)).toBe(12.5);
+    expect(sanitizeGpsSpeedMetersPerSecond(0)).toBe(0);
+    expect(sanitizeGpsSpeedMetersPerSecond(-1)).toBeNull();
+    expect(sanitizeGpsSpeedMetersPerSecond(500)).toBe(500);
+    expect(sanitizeGpsSpeedMetersPerSecond(501)).toBeNull();
+    expect(sanitizeGpsSpeedMetersPerSecond(Number.NaN)).toBeNull();
+    expect(sanitizeGpsSpeedMetersPerSecond(Number.POSITIVE_INFINITY)).toBeNull();
+    expect(sanitizeGpsSpeedMetersPerSecond('12')).toBeNull();
+
+    expect(sanitizeGpsAccuracyMeters(5)).toBe(5);
+    expect(sanitizeGpsAccuracyMeters(0)).toBe(0);
+    expect(sanitizeGpsAccuracyMeters(-1)).toBeNull();
+    expect(sanitizeGpsAccuracyMeters(Number.NaN)).toBeNull();
+    expect(sanitizeGpsAccuracyMeters(null)).toBeNull();
+  });
+
+  it('rejette les relevés GPS trop anciens, hors ordre ou physiquement impossibles', () => {
+    const epoch = 1_700_000_000_000;
+    expect(isGpsSampleStaleByAge(epoch - 16_000, epoch)).toBe(true);
+    expect(isGpsSampleStaleByAge(epoch - 15_000, epoch)).toBe(false);
+    expect(isGpsSampleStaleByAge(epoch - 1000, epoch)).toBe(false);
+    // Horodatages non epoch (tests, horloges relatives) : âge absolu non évaluable.
+    expect(isGpsSampleStaleByAge(1, epoch)).toBe(false);
+    expect(isGpsSampleStaleByAge(null, epoch)).toBe(false);
+
+    expect(isGpsSampleOutOfOrder(2000, 1000)).toBe(true);
+    expect(isGpsSampleOutOfOrder(2000, 2000)).toBe(false);
+    expect(isGpsSampleOutOfOrder(2000, 3000)).toBe(false);
+    expect(isGpsSampleOutOfOrder(null, 1000)).toBe(false);
+    expect(isGpsSampleOutOfOrder(2000, null)).toBe(false);
+
+    // 1000 km/h ≈ 278 m/s : accepté.
+    const fast = { lat: A.lat + 278 / 111_320, lon: A.lon };
+    expect(isPlausibleGpsMove(A, fast, 1000)).toBe(true);
+    // Saut de ~2,2 km en 1 s : rejeté.
+    const teleport = { lat: A.lat + 0.02, lon: A.lon };
+    expect(isPlausibleGpsMove(A, teleport, 1000)).toBe(false);
+    // Même saut avec 5 s écoulées (~445 m/s) : plausible.
+    expect(isPlausibleGpsMove(A, teleport, 5000)).toBe(true);
+    // Sans intervalle fiable, on ne conclut pas à une téléportation.
+    expect(isPlausibleGpsMove(A, teleport, 0)).toBe(true);
+    expect(isPlausibleGpsMove(A, teleport, null)).toBe(true);
+  });
+
+  it('dérive la vitesse du déplacement uniquement avec un intervalle exploitable', () => {
+    expect(deriveGpsSpeedMetersPerSecond(100, 1000)).toBeCloseTo(100, 5);
+    expect(deriveGpsSpeedMetersPerSecond(100, 49)).toBeNull();
+    expect(deriveGpsSpeedMetersPerSecond(100, null)).toBeNull();
+    expect(deriveGpsSpeedMetersPerSecond(0, 1000)).toBeNull();
+    expect(deriveGpsSpeedMetersPerSecond(-10, 1000)).toBeNull();
+    // Au-delà de la vitesse maximale plausible : ignorée.
+    expect(deriveGpsSpeedMetersPerSecond(2000, 1000)).toBeNull();
+  });
+});
+
+describe('annonces vocales', () => {
+  function nav(overrides: Partial<NavigationState> = {}): NavigationState {
+    return {
+      hasFix: true,
+      position: A,
+      progressMeters: 0,
+      remainingMeters: 1000,
+      remainingDurationSeconds: 60,
+      progressRatio: 0,
+      distanceFromRouteMeters: 0,
+      snappedPoint: A,
+      segmentIndex: 0,
+      steps: [step0, step1],
+      currentStepIndex: 0,
+      currentStep: step0,
+      nextStep: step1,
+      distanceToNextStepMeters: 600,
+      offRoute: false,
+      arrived: false,
+      routeLengthMeters: 1000,
+      ...overrides,
+    };
+  }
+
+  it('nettoie les préfixes de distance et formate les distances parlées', () => {
+    expect(stripDistancePrefix('Dans 200 mètres, tournez à droite')).toBe('tournez à droite');
+    expect(stripDistancePrefix('Dans 1,5 kilomètres, puis tournez')).toBe('tournez');
+    expect(stripDistancePrefix('Puis tournez à gauche')).toBe('tournez à gauche');
+    expect(formatSpokenDistance(0)).toBe('10');
+    expect(formatSpokenDistance(4)).toBe('10');
+    expect(formatSpokenDistance(47)).toBe('50');
+    expect(formatSpokenDistance(123)).toBe('100');
+    expect(formatSpokenDistance(500)).toBe('500');
+    expect(buildVoiceInstructionText(step1, 'far', 500)).toBe(
+      'Dans 500 mètres, tournez à droite dans Rue X',
+    );
+    expect(buildVoiceInstructionText(step1, 'near', 200)).toBe(
+      'Dans 200 mètres, tournez à droite dans Rue X',
+    );
+    expect(buildVoiceInstructionText(step1, 'now', 30)).toBe('Tournez à droite dans Rue X');
+    expect(buildStartInstruction(route)).toBe(step0.verbalInstruction);
+  });
+
+  it('annonce le départ puis les seuils 500/200/50 m sans répétition', () => {
+    let state = createVoiceAnnouncementState();
+    const start = selectVoiceAnnouncement(nav(), state);
+    expect(start.announcement).toMatchObject({ kind: 'start', stepIndex: 0 });
+    state = start.state;
+    expect(state.started).toBe(true);
+
+    const far = selectVoiceAnnouncement(nav({ distanceToNextStepMeters: 500 }), state);
+    expect(far.announcement).toMatchObject({
+      kind: 'far',
+      stepIndex: 1,
+      text: 'Dans 500 mètres, tournez à droite dans Rue X',
+    });
+    state = far.state;
+    expect(selectVoiceAnnouncement(nav({ distanceToNextStepMeters: 480 }), state).announcement).toBeNull();
+
+    const near = selectVoiceAnnouncement(nav({ distanceToNextStepMeters: 200 }), state);
+    expect(near.announcement).toMatchObject({ kind: 'near', text: 'Dans 200 mètres, tournez à droite dans Rue X' });
+    state = near.state;
+    expect(selectVoiceAnnouncement(nav({ distanceToNextStepMeters: 150 }), state).announcement).toBeNull();
+
+    const now = selectVoiceAnnouncement(nav({ distanceToNextStepMeters: 50 }), state);
+    expect(now.announcement).toMatchObject({ kind: 'now', text: 'Tournez à droite dans Rue X' });
+    state = now.state;
+    expect(selectVoiceAnnouncement(nav({ distanceToNextStepMeters: 10 }), state).announcement).toBeNull();
+    expect(selectVoiceAnnouncement(nav({ distanceToNextStepMeters: 600 }), state).announcement).toBeNull();
+  });
+
+  it('réinitialise le palier pour une nouvelle manœuvre et ignore les étapes sans manœuvre', () => {
+    const state = { started: true, lastStepIndex: 1, lastKindRank: 3, arrivalAnnounced: false };
+    const nextStep: RouteStep = {
+      ...step1,
+      index: 2,
+      instruction: 'Tournez à gauche',
+      verbalInstruction: 'Tournez à gauche',
+    };
+    const newStep = selectVoiceAnnouncement(
+      nav({ nextStep, distanceToNextStepMeters: 180 }),
+      state,
+    );
+    expect(newStep.announcement).toMatchObject({
+      kind: 'near',
+      stepIndex: 2,
+      text: 'Dans 200 mètres, tournez à gauche',
+    });
+
+    const destinationStep: RouteStep = { ...step1, index: 2, maneuverType: 4 };
+    expect(
+      selectVoiceAnnouncement(nav({ nextStep: destinationStep, distanceToNextStepMeters: 20 }), state)
+        .announcement,
+    ).toBeNull();
+  });
+
+  it('annonce l’arrivée une seule fois', () => {
+    let state: VoiceAnnouncementState = {
+      started: true,
+      lastStepIndex: 1,
+      lastKindRank: 2,
+      arrivalAnnounced: false,
+    };
+    const arrived = selectVoiceAnnouncement(
+      nav({ arrived: true, nextStep: null, distanceToNextStepMeters: 0 }),
+      state,
+    );
+    expect(arrived.announcement).toMatchObject({
+      kind: 'arrival',
+      text: fr.navigation.voice.arrival,
+    });
+    state = arrived.state;
+    expect(state.arrivalAnnounced).toBe(true);
+    expect(
+      selectVoiceAnnouncement(nav({ arrived: true, nextStep: null }), state).announcement,
+    ).toBeNull();
+  });
+});

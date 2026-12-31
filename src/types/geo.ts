@@ -30,3 +30,27 @@ export type GeolocationOutcome =
   | { status: 'granted'; location: MapCoords; accuracy?: number }
   | { status: 'denied' }
   | { status: 'unavailable' };
+
+export type GeolocationWatchError = 'denied' | 'unavailable';
+
+export interface GeolocationSample {
+  lat: number;
+  lon: number;
+  accuracy: number | null;
+  heading: number | null;
+  speed: number | null;
+  timestamp: number;
+}
+
+export interface GeolocationWatchOptions {
+  enableHighAccuracy?: boolean;
+  timeout?: number;
+  maximumAge?: number;
+}
+
+export interface GeolocationWatchHandle {
+  remove(): void;
+}
+
+export type GeolocationWatchCallback = (sample: GeolocationSample) => void;
+export type GeolocationWatchErrorCallback = (error: GeolocationWatchError) => void;

@@ -271,6 +271,56 @@ describe('useRoutePlanner', () => {
     });
   });
 
+  it('gère la préférence trafic pour les profils motorisés sans la perdre au retour', async () => {
+    const { planner, calculateRoute } = setup();
+    calculateRoute.mockResolvedValue([primaryCar]);
+
+    planner.open(destination);
+    expect(planner.traffic.value).toBe(false);
+    expect(planner.trafficApplicable.value).toBe(true);
+
+    planner.setTraffic(true);
+    expect(planner.traffic.value).toBe(true);
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    planner.setOriginMode('center');
+    await flushPromises();
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    expect(calculateRoute.mock.calls[0][0].traffic).toBe(true);
+
+    planner.setTraffic(true);
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+
+    planner.setProfile('bicycle');
+    await flushPromises();
+    expect(planner.trafficApplicable.value).toBe(false);
+    expect(calculateRoute).toHaveBeenCalledTimes(2);
+    expect(calculateRoute.mock.calls[1][0]).toMatchObject({ profile: 'bicycle', traffic: false });
+    expect(planner.traffic.value).toBe(true);
+
+    planner.setTraffic(false);
+    expect(planner.traffic.value).toBe(true);
+    expect(calculateRoute).toHaveBeenCalledTimes(2);
+
+    planner.setProfile('car');
+    await flushPromises();
+    expect(planner.trafficApplicable.value).toBe(true);
+    expect(calculateRoute).toHaveBeenCalledTimes(3);
+    expect(calculateRoute.mock.calls[2][0]).toMatchObject({ profile: 'car', traffic: true });
+
+    planner.setTraffic(false);
+    await flushPromises();
+    expect(calculateRoute).toHaveBeenCalledTimes(4);
+    expect(calculateRoute.mock.calls[3][0].traffic).toBe(false);
+
+    planner.setProfile('pedestrian');
+    expect(planner.trafficApplicable.value).toBe(false);
+    planner.setTraffic(true);
+    expect(planner.traffic.value).toBe(false);
+    await flushPromises();
+    expect(calculateRoute.mock.calls[4][0]).toMatchObject({ profile: 'pedestrian', traffic: false });
+  });
+
   it('annule la requête précédente et ignore une réponse obsolète reçue dans le désordre', async () => {
     const user = { lat: 48.8566, lon: 2.3522 };
     const { planner, calculateRoute } = setup({ user });
@@ -396,6 +446,76 @@ describe('useRoutePlanner', () => {
     await flushPromises();
     expect(planner.status.value).toBe('idle');
     expect(planner.routes.value).toEqual([]);
+  });
+
+  it('applique un contexte de navigation restauré (profil, évitements filtrés, trafic)', () => {
+    const { planner, calculateRoute } = setup();
+    calculateRoute.mockResolvedValue([bicycleRoute]);
+
+    planner.applyContext({
+      profile: 'motorcycle',
+      avoid: { avoidHighways: true, avoidTolls: true, avoidFerries: true },
+      traffic: true,
+    });
+    expect(planner.profile.value).toBe('motorcycle');
+    expect(planner.avoidOptions.value).toEqual({
+      avoidHighways: true,
+      avoidTolls: true,
+      avoidFerries: true,
+    });
+    expect(planner.traffic.value).toBe(true);
+    expect(planner.trafficApplicable.value).toBe(true);
+
+    // Profil non motorisé : options non applicables remises à false et trafic désactivé.
+    planner.applyContext({
+      profile: 'pedestrian',
+      avoid: { avoidHighways: true, avoidTolls: true, avoidFerries: true },
+      traffic: true,
+    });
+    expect(planner.profile.value).toBe('pedestrian');
+    expect(planner.avoidOptions.value).toEqual({
+      avoidHighways: false,
+      avoidTolls: false,
+      avoidFerries: true,
+    });
+    expect(planner.traffic.value).toBe(false);
+    expect(planner.trafficApplicable.value).toBe(false);
+
+    // Clés d'évitement manquantes ou non booléennes : valeur false par défaut.
+    planner.applyContext({
+      profile: 'bicycle',
+      avoid: { avoidHighways: true, avoidTolls: false, avoidFerries: 'yes' },
+      traffic: true,
+    } as never);
+    expect(planner.profile.value).toBe('bicycle');
+    expect(planner.avoidOptions.value).toEqual({
+      avoidHighways: false,
+      avoidTolls: false,
+      avoidFerries: false,
+    });
+    expect(planner.traffic.value).toBe(false);
+
+    // Profil invalide : contexte entièrement ignoré.
+    planner.applyContext({
+      profile: 'truck',
+      avoid: { avoidHighways: true, avoidTolls: false, avoidFerries: false },
+      traffic: true,
+    } as never);
+    expect(planner.profile.value).toBe('bicycle');
+    expect(planner.traffic.value).toBe(false);
+
+    planner.applyContext(null as never);
+    expect(planner.profile.value).toBe('bicycle');
+
+    // Les options restaurées sont bien transmises au calcul suivant.
+    planner.open(destination);
+    planner.setOriginMode('center');
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    expect(calculateRoute.mock.calls[0][0]).toMatchObject({
+      profile: 'bicycle',
+      traffic: false,
+      avoid: { avoidHighways: false, avoidTolls: false, avoidFerries: false },
+    });
   });
 
   it('dispose annule la requête active', () => {

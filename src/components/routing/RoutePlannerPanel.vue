@@ -8,14 +8,17 @@ import {
   Footprints,
   Gauge,
   LocateFixed,
+  Navigation,
   RotateCcw,
   Ship,
   Signpost,
+  TrafficCone,
   X,
 } from 'lucide-vue-next';
 import { fr } from '@/i18n/fr';
 import {
   ROUTE_AVOID_KEYS_BY_PROFILE,
+  isRouteTrafficApplicable,
   type RouteAvoidKey,
   type RouteAvoidOptions,
   type RouteDestination,
@@ -31,6 +34,7 @@ const props = defineProps<{
   status: RouteStatus;
   profile: RouteProfile;
   avoidOptions: RouteAvoidOptions;
+  traffic: boolean;
   routes: readonly RouteOption[];
   selectedRouteId: string | null;
   originMode: RouteOriginMode;
@@ -42,8 +46,10 @@ const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'select-profile', profile: RouteProfile): void;
   (e: 'set-avoid', key: RouteAvoidKey, enabled: boolean): void;
+  (e: 'set-traffic', enabled: boolean): void;
   (e: 'select-origin', mode: RouteOriginMode): void;
   (e: 'select-route', routeId: string): void;
+  (e: 'start-navigation'): void;
   (e: 'retry'): void;
 }>();
 
@@ -93,6 +99,7 @@ const availableAvoidOptions = computed(() => {
 });
 
 const profileLabels = computed(() => fr.routing.profiles[props.profile] ?? '');
+const trafficApplicable = computed(() => isRouteTrafficApplicable(props.profile));
 
 function toggleAvoidOption(option: AvoidOption) {
   emit('set-avoid', option.key, !props.avoidOptions[option.key]);
@@ -202,6 +209,23 @@ function routeTitle(index: number): string {
           </button>
         </div>
       </div>
+
+      <div v-if="trafficApplicable" class="control-group route-traffic-group">
+        <span id="route-traffic-label" class="control-label">{{ fr.routing.traffic.label }}</span>
+        <div class="avoid-options" role="group" aria-labelledby="route-traffic-label">
+          <button
+            type="button"
+            class="option-btn route-traffic-btn"
+            :class="{ active: props.traffic }"
+            :aria-label="fr.routing.traffic.ariaLabel"
+            :aria-pressed="props.traffic"
+            @click="emit('set-traffic', !props.traffic)"
+          >
+            <TrafficCone :size="14" aria-hidden="true" />
+            <span>{{ fr.routing.traffic.enabled }}</span>
+          </button>
+        </div>
+      </div>
     </div>
 
     <p v-if="props.status === 'idle'" class="route-hint">{{ fr.routing.idleCenterHint }}</p>
@@ -225,34 +249,43 @@ function routeTitle(index: number): string {
       </button>
     </div>
 
-    <div
-      v-else-if="props.status === 'success' && props.routes.length > 0"
-      class="route-list"
-      role="group"
-      :aria-label="fr.routing.routesAriaLabel"
-    >
-      <button
-        v-for="(route, index) in props.routes"
-        :key="route.id"
-        type="button"
-        class="route-option"
-        :class="{ selected: route.id === props.selectedRouteId }"
-        :aria-pressed="route.id === props.selectedRouteId"
-        @click="emit('select-route', route.id)"
+    <template v-else-if="props.status === 'success' && props.routes.length > 0">
+      <div
+        class="route-list"
+        role="group"
+        :aria-label="fr.routing.routesAriaLabel"
       >
-        <span class="route-radio" aria-hidden="true" />
-        <span class="route-option-body">
-          <span class="route-option-title">{{ routeTitle(index) }}</span>
-          <span class="route-metrics">
-            <span class="route-metric route-distance">{{ formatDistance(route.distanceMeters) }}</span>
-            <span class="route-metric route-duration">{{ formatDuration(route.durationSeconds) }}</span>
-            <span class="route-metric route-eta">
-              {{ fr.routing.etaPrefix }} {{ formatEta(route.durationSeconds) }}
+        <button
+          v-for="(route, index) in props.routes"
+          :key="route.id"
+          type="button"
+          class="route-option"
+          :class="{ selected: route.id === props.selectedRouteId }"
+          :aria-pressed="route.id === props.selectedRouteId"
+          @click="emit('select-route', route.id)"
+        >
+          <span class="route-radio" aria-hidden="true" />
+          <span class="route-option-body">
+            <span class="route-option-title">{{ routeTitle(index) }}</span>
+            <span class="route-metrics">
+              <span class="route-metric route-distance">{{ formatDistance(route.distanceMeters) }}</span>
+              <span class="route-metric route-duration">{{ formatDuration(route.durationSeconds) }}</span>
+              <span class="route-metric route-eta">
+                {{ fr.routing.etaPrefix }} {{ formatEta(route.durationSeconds) }}
+              </span>
             </span>
           </span>
-        </span>
+        </button>
+      </div>
+      <button
+        type="button"
+        class="btn btn-primary route-start-btn"
+        @click="emit('start-navigation')"
+      >
+        <Navigation :size="16" aria-hidden="true" />
+        <span>{{ fr.routing.startNavigation }}</span>
       </button>
-    </div>
+    </template>
   </section>
 </template>
 
@@ -442,6 +475,10 @@ function routeTitle(index: number): string {
 .route-list {
   display: grid;
   gap: 6px;
+}
+
+.route-start-btn {
+  width: 100%;
 }
 
 .route-option {

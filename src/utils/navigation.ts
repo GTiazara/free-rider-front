@@ -1,0 +1,747 @@
+import { fr } from '@/i18n/fr';
+import type { MapCoords } from '@/types/geo';
+import {
+  normalizeSpeedLimitKmh,
+  type RouteLane,
+  type RouteOption,
+  type RouteStep,
+} from '@/types/routing';
+
+export const EARTH_RADIUS_METERS = 6371000;
+export const DEFAULT_OFF_ROUTE_THRESHOLD_METERS = 45;
+export const DEFAULT_ARRIVAL_THRESHOLD_METERS = 25;
+export const DEFAULT_ARRIVAL_OVERSHOOT_METERS = 1000;
+export const VOICE_FAR_THRESHOLD_METERS = 500;
+export const VOICE_NEAR_THRESHOLD_METERS = 200;
+export const VOICE_NOW_THRESHOLD_METERS = 50;
+export const MAX_GPS_ACCURACY_METERS = 150;
+// ~1800 km/h : accepte les vitesses extrêmes simulées (1000 km/h ≈ 278 m/s)
+// tout en rejetant les sauts GPS aberrants (téléportations, glitchs).
+export const MAX_PLAUSIBLE_GPS_SPEED_METERS_PER_SECOND = 500;
+export const MIN_GPS_MOVE_WINDOW_SECONDS = 2;
+export const MAX_GPS_SAMPLE_AGE_MS = 15_000;
+export const GPS_STALE_TIMEOUT_MS = 12_000;
+export const SPEED_LIMIT_TOLERANCE_KMH = 5;
+const MIN_EPOCH_TIMESTAMP_MS = 1_000_000_000_000;
+const METERS_PER_DEGREE = 111_320;
+
+export type NavigationRoute = Pick<
+  RouteOption,
+  'geometry' | 'distanceMeters' | 'durationSeconds'
+> & {
+  steps?: readonly RouteStep[];
+};
+
+export interface NavigationStateOptions {
+  arrivalThresholdMeters?: number;
+  offRouteThresholdMeters?: number;
+  arrivalOvershootMeters?: number;
+}
+
+export interface NavigationState {
+  hasFix: boolean;
+  position: MapCoords;
+  progressMeters: number;
+  remainingMeters: number;
+  remainingDurationSeconds: number;
+  progressRatio: number;
+  distanceFromRouteMeters: number;
+  snappedPoint: MapCoords | null;
+  segmentIndex: number;
+  steps: readonly RouteStep[];
+  currentStepIndex: number;
+  currentStep: RouteStep | null;
+  nextStep: RouteStep | null;
+  distanceToNextStepMeters: number;
+  offRoute: boolean;
+  arrived: boolean;
+  routeLengthMeters: number;
+}
+
+function isValidCoords(value: unknown): value is MapCoords {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as { lat?: unknown; lon?: unknown };
+  return (
+    typeof candidate.lat === 'number' &&
+    Number.isFinite(candidate.lat) &&
+    candidate.lat >= -90 &&
+    candidate.lat <= 90 &&
+    typeof candidate.lon === 'number' &&
+    Number.isFinite(candidate.lon) &&
+    candidate.lon >= -180 &&
+    candidate.lon <= 180
+  );
+}
+
+export function isValidMapCoords(value: unknown): value is MapCoords {
+  return isValidCoords(value);
+}
+
+export function sanitizeGpsSpeedMetersPerSecond(raw: unknown): number | null {
+  if (
+    typeof raw !== 'number' ||
+    !Number.isFinite(raw) ||
+    raw < 0 ||
+    raw > MAX_PLAUSIBLE_GPS_SPEED_METERS_PER_SECOND
+  ) {
+    return null;
+  }
+  return raw;
+}
+
+export function sanitizeGpsAccuracyMeters(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return null;
+  return raw;
+}
+
+export function isGpsSampleStaleByAge(
+  timestamp: unknown,
+  nowMs: number,
+  maxAgeMs: number = MAX_GPS_SAMPLE_AGE_MS,
+): boolean {
+  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) {
+    return false;
+  }
+  // Les horodatages non epoch (tests, horloges relatives) ne permettent pas de
+  // mesurer un âge absolu : seule la fraîcheur relative est contrôlée.
+  if (timestamp < MIN_EPOCH_TIMESTAMP_MS) return false;
+  if (!Number.isFinite(nowMs)) return false;
+  return nowMs - timestamp > maxAgeMs;
+}
+
+export function isGpsSampleOutOfOrder(
+  previousTimestamp: number | null,
+  nextTimestamp: unknown,
+): boolean {
+  if (previousTimestamp === null) return false;
+  if (typeof nextTimestamp !== 'number' || !Number.isFinite(nextTimestamp) || nextTimestamp <= 0) {
+    return false;
+  }
+  return nextTimestamp < previousTimestamp;
+}
+
+export function isPlausibleGpsMove(
+  previous: MapCoords,
+  next: MapCoords,
+  elapsedMs: number | null,
+  maxSpeedMetersPerSecond: number = MAX_PLAUSIBLE_GPS_SPEED_METERS_PER_SECOND,
+): boolean {
+  if (
+    elapsedMs === null ||
+    !Number.isFinite(elapsedMs) ||
+    elapsedMs <= 0 ||
+    !isValidCoords(previous) ||
+    !isValidCoords(next)
+  ) {
+    // Sans intervalle de temps fiable (horodatages identiques ou absents), on
+    // ne peut pas conclure à une téléportation : le relevé reste accepté.
+    return true;
+  }
+  const distance = haversineDistanceMeters(previous, next);
+  const windowSeconds = Math.max(elapsedMs / 1000, MIN_GPS_MOVE_WINDOW_SECONDS);
+  return distance <= maxSpeedMetersPerSecond * windowSeconds;
+}
+
+export function deriveGpsSpeedMetersPerSecond(
+  distanceMeters: number,
+  elapsedMs: number | null,
+): number | null {
+  if (
+    !Number.isFinite(distanceMeters) ||
+    distanceMeters <= 0 ||
+    elapsedMs === null ||
+    !Number.isFinite(elapsedMs) ||
+    elapsedMs < 50
+  ) {
+    return null;
+  }
+  return sanitizeGpsSpeedMetersPerSecond(distanceMeters / (elapsedMs / 1000));
+}
+
+export function isOverspeeding(
+  speedMetersPerSecond: number | null | undefined,
+  speedLimitKmh: number | null | undefined,
+  toleranceKmh: number = SPEED_LIMIT_TOLERANCE_KMH,
+): boolean {
+  if (
+    typeof speedMetersPerSecond !== 'number' ||
+    !Number.isFinite(speedMetersPerSecond) ||
+    speedMetersPerSecond < 0
+  ) {
+    return false;
+  }
+  const limit = normalizeSpeedLimitKmh(speedLimitKmh);
+  if (limit === null) return false;
+  return speedMetersPerSecond * 3.6 > limit + Math.max(0, toleranceKmh);
+}
+
+function isBeyondDestinationCorridor(
+  position: MapCoords,
+  geometry: readonly MapCoords[],
+  lateralToleranceMeters: number,
+  maxOvershootMeters: number,
+): boolean {
+  if (geometry.length < 2) return false;
+  const end = geometry[geometry.length - 1];
+  const start = geometry[geometry.length - 2];
+  if (!isValidCoords(start) || !isValidCoords(end) || !isValidCoords(position)) return false;
+  if (haversineDistanceMeters(end, position) > maxOvershootMeters) return false;
+
+  const referenceLat = toRadians((start.lat + end.lat + position.lat) / 3);
+  const cosLat = Math.cos(referenceLat) || 1;
+  const dirX = (end.lon - start.lon) * cosLat;
+  const dirY = end.lat - start.lat;
+  const length = Math.hypot(dirX, dirY);
+  if (length <= 0) return false;
+  const relX = (position.lon - end.lon) * cosLat;
+  const relY = position.lat - end.lat;
+  const along = (relX * dirX + relY * dirY) / length;
+  if (along <= 0) return false;
+  const lateral = Math.abs(relX * dirY - relY * dirX) / length;
+  const alongMeters = along * METERS_PER_DEGREE;
+  const lateralMeters = lateral * METERS_PER_DEGREE;
+  return alongMeters > 0 && alongMeters <= maxOvershootMeters && lateralMeters <= lateralToleranceMeters;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+export function toRadians(degrees: number): number {
+  return (degrees * Math.PI) / 180;
+}
+
+export function normalizeBearing(degrees: number): number {
+  if (!Number.isFinite(degrees)) return 0;
+  return ((degrees % 360) + 360) % 360;
+}
+
+export function haversineDistanceMeters(a: MapCoords, b: MapCoords): number {
+  if (!isValidCoords(a) || !isValidCoords(b)) return 0;
+  const dLat = toRadians(b.lat - a.lat);
+  const dLon = toRadians(b.lon - a.lon);
+  const lat1 = toRadians(a.lat);
+  const lat2 = toRadians(b.lat);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLon = Math.sin(dLon / 2);
+  const h = sinLat * sinLat + Math.cos(lat1) * Math.cos(lat2) * sinLon * sinLon;
+  return 2 * EARTH_RADIUS_METERS * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+export function bearingDegrees(a: MapCoords, b: MapCoords): number {
+  if (!isValidCoords(a) || !isValidCoords(b)) return 0;
+  if (a.lat === b.lat && a.lon === b.lon) return 0;
+  const lat1 = toRadians(a.lat);
+  const lat2 = toRadians(b.lat);
+  const dLon = toRadians(b.lon - a.lon);
+  const y = Math.sin(dLon) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+  return normalizeBearing((Math.atan2(y, x) * 180) / Math.PI);
+}
+
+export function computeCumulativeDistances(geometry: readonly MapCoords[]): number[] {
+  if (!Array.isArray(geometry) || geometry.length === 0) return [];
+  const cumulative: number[] = [0];
+  for (let i = 1; i < geometry.length; i += 1) {
+    const previous = cumulative[i - 1];
+    cumulative.push(previous + haversineDistanceMeters(geometry[i - 1], geometry[i]));
+  }
+  return cumulative;
+}
+
+interface SegmentProjection {
+  point: MapCoords;
+  t: number;
+}
+
+function projectOnSegment(point: MapCoords, start: MapCoords, end: MapCoords): SegmentProjection {
+  const referenceLat = toRadians((start.lat + end.lat + point.lat) / 3);
+  const cosLat = Math.cos(referenceLat) || 1;
+  const ax = start.lon * cosLat;
+  const ay = start.lat;
+  const bx = end.lon * cosLat;
+  const by = end.lat;
+  const px = point.lon * cosLat;
+  const py = point.lat;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lengthSquared = dx * dx + dy * dy;
+  let t = 0;
+  if (lengthSquared > 0) {
+    t = clamp(((px - ax) * dx + (py - ay) * dy) / lengthSquared, 0, 1);
+  }
+  return {
+    point: {
+      lat: start.lat + (end.lat - start.lat) * t,
+      lon: start.lon + (end.lon - start.lon) * t,
+    },
+    t,
+  };
+}
+
+export interface RouteProjection {
+  point: MapCoords;
+  distanceMeters: number;
+  progressMeters: number;
+  segmentIndex: number;
+  geometryIndex: number;
+}
+
+export function projectOnRoute(
+  point: MapCoords,
+  geometry: readonly MapCoords[],
+): RouteProjection | null {
+  if (!isValidCoords(point) || !Array.isArray(geometry) || geometry.length === 0) return null;
+  const first = geometry[0];
+  if (!isValidCoords(first)) return null;
+  if (geometry.length === 1) {
+    return {
+      point: { ...first },
+      distanceMeters: haversineDistanceMeters(point, first),
+      progressMeters: 0,
+      segmentIndex: 0,
+      geometryIndex: 0,
+    };
+  }
+
+  const cumulative = computeCumulativeDistances(geometry);
+  let best: RouteProjection | null = null;
+  for (let i = 0; i < geometry.length - 1; i += 1) {
+    const start = geometry[i];
+    const end = geometry[i + 1];
+    if (!isValidCoords(start) || !isValidCoords(end)) continue;
+    const projection = projectOnSegment(point, start, end);
+    const distanceMeters = haversineDistanceMeters(point, projection.point);
+    const segmentLength = cumulative[i + 1] - cumulative[i];
+    const progressMeters = cumulative[i] + segmentLength * projection.t;
+    if (!best || distanceMeters < best.distanceMeters) {
+      best = {
+        point: projection.point,
+        distanceMeters,
+        progressMeters,
+        segmentIndex: i,
+        geometryIndex: i + 1,
+      };
+    }
+  }
+  return best;
+}
+
+export function createFallbackStep(route: NavigationRoute): RouteStep {
+  const geometryLength = Array.isArray(route.geometry) ? route.geometry.length : 0;
+  return {
+    index: 0,
+    instruction: fr.navigation.fallbackInstruction,
+    verbalInstruction: fr.navigation.fallbackVerbalInstruction,
+    distanceMeters: Math.max(0, Math.round(route.distanceMeters || 0)),
+    durationSeconds: Math.max(0, Math.round(route.durationSeconds || 0)),
+    geometryIndex: 0,
+    endGeometryIndex: Math.max(0, geometryLength - 1),
+    streetNames: [],
+    maneuverType: 0,
+    roundaboutExitCount: null,
+    lanes: [],
+    speedLimitKmh: null,
+  };
+}
+
+function isRenderableLane(lane: unknown): lane is RouteLane {
+  if (!lane || typeof lane !== 'object') return false;
+  const candidate = lane as Partial<RouteLane>;
+  return (
+    Array.isArray(candidate.directions) &&
+    candidate.directions.some(direction => typeof direction === 'string' && direction.trim() !== '')
+  );
+}
+
+function normalizeStep(
+  raw: RouteStep,
+  index: number,
+  geometryLength: number,
+): RouteStep | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const instruction = typeof raw.instruction === 'string' ? raw.instruction.trim() : '';
+  if (!instruction) return null;
+  const verbalInstruction =
+    typeof raw.verbalInstruction === 'string' && raw.verbalInstruction.trim() !== ''
+      ? raw.verbalInstruction.trim()
+      : instruction;
+  const maxIndex = Math.max(0, geometryLength - 1);
+  const rawStart =
+    typeof raw.geometryIndex === 'number' && Number.isFinite(raw.geometryIndex)
+      ? Math.trunc(raw.geometryIndex)
+      : 0;
+  const rawEnd =
+    typeof raw.endGeometryIndex === 'number' && Number.isFinite(raw.endGeometryIndex)
+      ? Math.trunc(raw.endGeometryIndex)
+      : rawStart;
+  const geometryIndex = clamp(rawStart, 0, maxIndex);
+  const endGeometryIndex = clamp(Math.max(rawStart, rawEnd), geometryIndex, maxIndex);
+  const lanes = Array.isArray(raw.lanes)
+    ? raw.lanes.filter(isRenderableLane).map(lane => ({
+        directions: lane.directions
+          .filter(direction => typeof direction === 'string')
+          .map(direction => direction.trim())
+          .filter(direction => direction.length > 0),
+        valid: lane.valid === true,
+        active: lane.active === true,
+      }))
+    : [];
+
+  return {
+    index,
+    instruction,
+    verbalInstruction,
+    distanceMeters:
+      typeof raw.distanceMeters === 'number' &&
+      Number.isFinite(raw.distanceMeters) &&
+      raw.distanceMeters >= 0
+        ? Math.round(raw.distanceMeters)
+        : 0,
+    durationSeconds:
+      typeof raw.durationSeconds === 'number' &&
+      Number.isFinite(raw.durationSeconds) &&
+      raw.durationSeconds >= 0
+        ? Math.round(raw.durationSeconds)
+        : 0,
+    geometryIndex,
+    endGeometryIndex,
+    streetNames: Array.isArray(raw.streetNames)
+      ? raw.streetNames
+          .filter(name => typeof name === 'string')
+          .map(name => name.trim())
+          .filter(name => name.length > 0)
+      : [],
+    maneuverType:
+      typeof raw.maneuverType === 'number' &&
+      Number.isInteger(raw.maneuverType) &&
+      raw.maneuverType >= 0
+        ? raw.maneuverType
+        : 0,
+    roundaboutExitCount:
+      typeof raw.roundaboutExitCount === 'number' &&
+      Number.isInteger(raw.roundaboutExitCount) &&
+      raw.roundaboutExitCount >= 0
+        ? raw.roundaboutExitCount
+        : null,
+    lanes,
+    speedLimitKmh: normalizeSpeedLimitKmh(raw.speedLimitKmh),
+  };
+}
+
+export function resolveNavigationSteps(route: NavigationRoute): RouteStep[] {
+  const geometryLength = Array.isArray(route.geometry) ? route.geometry.length : 0;
+  const rawSteps = Array.isArray(route.steps) ? route.steps : [];
+  const normalized: Array<{ step: RouteStep; order: number }> = [];
+  rawSteps.forEach((raw, order) => {
+    const step = normalizeStep(raw, order, geometryLength);
+    if (step) normalized.push({ step, order });
+  });
+  if (normalized.length === 0) {
+    return [createFallbackStep(route)];
+  }
+  normalized.sort((a, b) => {
+    if (a.step.geometryIndex !== b.step.geometryIndex) {
+      return a.step.geometryIndex - b.step.geometryIndex;
+    }
+    return a.order - b.order;
+  });
+  return normalized.map((entry, index) => ({ ...entry.step, index }));
+}
+
+function createNeutralState(
+  route: NavigationRoute,
+  position: MapCoords,
+  steps: RouteStep[],
+  hasFix: boolean,
+): NavigationState {
+  const first = steps[0] ?? null;
+  const next = steps[1] ?? null;
+  return {
+    hasFix,
+    position: isValidCoords(position) ? { ...position } : { lat: 0, lon: 0 },
+    progressMeters: 0,
+    remainingMeters: Math.max(0, route.distanceMeters || 0),
+    remainingDurationSeconds: Math.max(0, Math.round(route.durationSeconds || 0)),
+    progressRatio: 0,
+    distanceFromRouteMeters: hasFix ? Number.POSITIVE_INFINITY : 0,
+    snappedPoint: null,
+    segmentIndex: -1,
+    steps,
+    currentStepIndex: 0,
+    currentStep: first,
+    nextStep: next,
+    distanceToNextStepMeters: 0,
+    offRoute: false,
+    arrived: false,
+    routeLengthMeters: 0,
+  };
+}
+
+export function computeNavigationState(
+  route: NavigationRoute,
+  position: MapCoords,
+  options: NavigationStateOptions = {},
+): NavigationState {
+  const steps = resolveNavigationSteps(route);
+  if (!isValidCoords(position)) {
+    return createNeutralState(route, position, steps, false);
+  }
+
+  const geometry = Array.isArray(route.geometry) ? route.geometry : [];
+  const cumulative = computeCumulativeDistances(geometry);
+  const geometryLength = geometry.length;
+  const routeLengthMeters = geometryLength > 0 ? cumulative[geometryLength - 1] : 0;
+  const projection = projectOnRoute(position, geometry);
+
+  if (!projection || geometryLength === 0) {
+    return { ...createNeutralState(route, position, steps, true), offRoute: false };
+  }
+
+  const maxGeometryIndex = Math.max(0, geometryLength - 1);
+  const stepStartMeters = steps.map(
+    step => cumulative[clamp(step.geometryIndex, 0, maxGeometryIndex)] ?? 0,
+  );
+  const stepEndMeters = steps.map(
+    step => cumulative[clamp(step.endGeometryIndex, 0, maxGeometryIndex)] ?? 0,
+  );
+
+  const offRouteThreshold = options.offRouteThresholdMeters ?? DEFAULT_OFF_ROUTE_THRESHOLD_METERS;
+  const arrivalThreshold = options.arrivalThresholdMeters ?? DEFAULT_ARRIVAL_THRESHOLD_METERS;
+  const maxOvershoot = options.arrivalOvershootMeters ?? DEFAULT_ARRIVAL_OVERSHOOT_METERS;
+  const overshoot = isBeyondDestinationCorridor(
+    position,
+    geometry,
+    Math.max(offRouteThreshold, arrivalThreshold),
+    maxOvershoot,
+  );
+
+  const clampedProgress = clamp(projection.progressMeters, 0, Math.max(0, routeLengthMeters));
+  const progressMeters = overshoot ? Math.max(0, routeLengthMeters) : clampedProgress;
+  const effectiveLength = routeLengthMeters > 0 ? routeLengthMeters : Math.max(0, route.distanceMeters || 0);
+  const remainingMeters = overshoot ? 0 : Math.max(0, effectiveLength - progressMeters);
+  const progressRatio = overshoot
+    ? 1
+    : effectiveLength > 0
+      ? clamp(progressMeters / effectiveLength, 0, 1)
+      : 0;
+
+  let currentStepIndex = 0;
+  for (let i = 0; i < steps.length; i += 1) {
+    if (stepStartMeters[i] <= progressMeters + 0.5) {
+      currentStepIndex = i;
+    } else {
+      break;
+    }
+  }
+  const currentStep = steps[currentStepIndex] ?? null;
+  const nextStep = steps[currentStepIndex + 1] ?? null;
+  const distanceToNextStepMeters = nextStep
+    ? Math.max(0, stepStartMeters[currentStepIndex + 1] - progressMeters)
+    : 0;
+
+  let remainingDuration = 0;
+  for (let i = currentStepIndex; i < steps.length; i += 1) {
+    const step = steps[i];
+    if (i === currentStepIndex) {
+      const start = stepStartMeters[i];
+      const end = stepEndMeters[i];
+      const span = end - start;
+      const fraction =
+        span > 0
+          ? clamp((end - progressMeters) / span, 0, 1)
+          : remainingMeters <= 0
+            ? 0
+            : 1;
+      remainingDuration += step.durationSeconds * fraction;
+    } else {
+      remainingDuration += step.durationSeconds;
+    }
+  }
+
+  const offRoute = overshoot ? false : projection.distanceMeters > offRouteThreshold;
+  const arrived =
+    geometryLength > 0 &&
+    (overshoot ||
+      (remainingMeters <= arrivalThreshold &&
+        projection.distanceMeters <= Math.max(offRouteThreshold, arrivalThreshold)));
+
+  return {
+    hasFix: true,
+    position: { ...position },
+    progressMeters,
+    remainingMeters,
+    remainingDurationSeconds: Math.max(0, Math.round(remainingDuration)),
+    progressRatio,
+    distanceFromRouteMeters: projection.distanceMeters,
+    snappedPoint: projection.point,
+    segmentIndex: projection.segmentIndex,
+    steps,
+    currentStepIndex,
+    currentStep,
+    nextStep,
+    distanceToNextStepMeters,
+    offRoute,
+    arrived,
+    routeLengthMeters,
+  };
+}
+
+export type VoiceAnnouncementKind = 'start' | 'far' | 'near' | 'now' | 'arrival';
+
+export interface VoiceAnnouncement {
+  kind: VoiceAnnouncementKind;
+  stepIndex: number | null;
+  text: string;
+}
+
+export interface VoiceAnnouncementState {
+  started: boolean;
+  lastStepIndex: number | null;
+  lastKindRank: number;
+  arrivalAnnounced: boolean;
+}
+
+export interface VoiceAnnouncementResult {
+  announcement: VoiceAnnouncement | null;
+  state: VoiceAnnouncementState;
+}
+
+export function createVoiceAnnouncementState(started = false): VoiceAnnouncementState {
+  return {
+    started,
+    lastStepIndex: null,
+    lastKindRank: 0,
+    arrivalAnnounced: false,
+  };
+}
+
+export function stripDistancePrefix(text: string): string {
+  return text
+    .trim()
+    .replace(
+      /^Dans\s+\d+(?:[.,]\d+)?\s*(?:mètres?|m|kilomètres?|km)\s*,?\s*/i,
+      '',
+    )
+    .replace(/^Puis\s+/i, '')
+    .trim();
+}
+
+function lowerFirst(text: string): string {
+  if (!text) return text;
+  return text.charAt(0).toLowerCase() + text.slice(1);
+}
+
+function upperFirst(text: string): string {
+  if (!text) return text;
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+export function formatSpokenDistance(meters: number): string {
+  if (!Number.isFinite(meters) || meters <= 0) return '10';
+  if (meters < 100) {
+    return String(Math.max(10, Math.round(meters / 10) * 10));
+  }
+  return String(clamp(Math.round(meters / 50) * 50, 50, 500));
+}
+
+export function buildVoiceInstructionText(
+  step: Pick<RouteStep, 'instruction' | 'verbalInstruction'>,
+  kind: 'far' | 'near' | 'now',
+  distanceMeters: number,
+): string {
+  const raw = stripDistancePrefix(step.verbalInstruction || step.instruction);
+  const base = raw || fr.navigation.fallbackVerbalInstruction;
+  if (kind === 'now') {
+    return upperFirst(lowerFirst(base));
+  }
+  return fr.navigation.voice.distanceAnnouncement
+    .replace('{distance}', formatSpokenDistance(distanceMeters))
+    .replace('{instruction}', lowerFirst(base));
+}
+
+export function buildStartInstruction(route: NavigationRoute): string {
+  const steps = resolveNavigationSteps(route);
+  const first = steps[0];
+  return first?.verbalInstruction || first?.instruction || fr.navigation.voice.start;
+}
+
+export function selectVoiceAnnouncement(
+  nav: NavigationState,
+  state: VoiceAnnouncementState,
+): VoiceAnnouncementResult {
+  if (!state.started) {
+    const step = nav.currentStep;
+    const text = step
+      ? step.verbalInstruction || step.instruction
+      : fr.navigation.voice.start;
+    return {
+      announcement: {
+        kind: 'start',
+        stepIndex: step?.index ?? null,
+        text,
+      },
+      state: { ...state, started: true },
+    };
+  }
+
+  if (nav.arrived) {
+    if (state.arrivalAnnounced) {
+      return { announcement: null, state };
+    }
+    return {
+      announcement: {
+        kind: 'arrival',
+        stepIndex: nav.nextStep?.index ?? nav.currentStep?.index ?? null,
+        text: fr.navigation.voice.arrival,
+      },
+      state: {
+        ...state,
+        arrivalAnnounced: true,
+        lastStepIndex: null,
+        lastKindRank: 0,
+      },
+    };
+  }
+
+  const nextStep = nav.nextStep;
+  if (!nextStep || nextStep.maneuverType === 4) {
+    return { announcement: null, state };
+  }
+
+  const distance = nav.distanceToNextStepMeters;
+  let kind: 'far' | 'near' | 'now' | null = null;
+  let rank = 0;
+  if (distance <= VOICE_NOW_THRESHOLD_METERS) {
+    kind = 'now';
+    rank = 3;
+  } else if (distance <= VOICE_NEAR_THRESHOLD_METERS) {
+    kind = 'near';
+    rank = 2;
+  } else if (distance <= VOICE_FAR_THRESHOLD_METERS) {
+    kind = 'far';
+    rank = 1;
+  }
+
+  if (!kind) {
+    return { announcement: null, state };
+  }
+  if (state.lastStepIndex === nextStep.index && state.lastKindRank >= rank) {
+    return { announcement: null, state };
+  }
+
+  return {
+    announcement: {
+      kind,
+      stepIndex: nextStep.index,
+      text: buildVoiceInstructionText(nextStep, kind, distance),
+    },
+    state: {
+      ...state,
+      lastStepIndex: nextStep.index,
+      lastKindRank: rank,
+    },
+  };
+}
+

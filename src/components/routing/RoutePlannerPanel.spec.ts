@@ -40,6 +40,7 @@ function mountPanel(overrides: Record<string, unknown> = {}) {
         avoidTolls: false,
         avoidFerries: false,
       },
+      traffic: false,
       routes: [],
       selectedRouteId: null,
       originMode: 'center',
@@ -140,6 +141,52 @@ describe('RoutePlannerPanel', () => {
     const pedestrianButtons = pedestrian.findAll('.route-avoid-btn');
     expect(pedestrianButtons).toHaveLength(1);
     expect(pedestrianButtons[0].text()).toBe(fr.routing.avoid.ferries);
+  });
+
+  it('propose la bascule trafic pour les profils motorisés avec aria-pressed et émet set-traffic', async () => {
+    const car = mountPanel({ profile: 'car', traffic: false });
+    const trafficButton = car.find('.route-traffic-btn');
+    expect(trafficButton.exists()).toBe(true);
+    expect(trafficButton.text()).toContain(fr.routing.traffic.enabled);
+    expect(trafficButton.attributes('aria-label')).toBe(fr.routing.traffic.ariaLabel);
+    expect(trafficButton.attributes('aria-pressed')).toBe('false');
+    expect(car.text()).toContain(fr.routing.traffic.label);
+
+    await trafficButton.trigger('click');
+    expect(car.emitted('set-traffic')).toEqual([[true]]);
+
+    const motorcycle = mountPanel({ profile: 'motorcycle', traffic: true });
+    expect(motorcycle.find('.route-traffic-btn').attributes('aria-pressed')).toBe('true');
+    await motorcycle.find('.route-traffic-btn').trigger('click');
+    expect(motorcycle.emitted('set-traffic')).toEqual([[false]]);
+
+    for (const profile of ['bicycle', 'pedestrian'] as const) {
+      const activeModes = mountPanel({ profile, traffic: true });
+      expect(activeModes.find('.route-traffic-btn').exists()).toBe(false);
+      expect(activeModes.find('.route-traffic-group').exists()).toBe(false);
+    }
+  });
+
+  it('affiche le bouton Démarrer la navigation uniquement quand des itinéraires sont proposés', async () => {
+    for (const status of ['idle', 'loading', 'empty', 'error'] as const) {
+      const wrapper = mountPanel({ status });
+      expect(wrapper.find('.route-start-btn').exists()).toBe(false);
+    }
+    const emptySuccess = mountPanel({ status: 'success', routes: [] });
+    expect(emptySuccess.find('.route-start-btn').exists()).toBe(false);
+
+    const wrapper = mountPanel({
+      status: 'success',
+      routes: [primaryRoute, alternateRoute],
+      selectedRouteId: 'primary',
+    });
+    const startButton = wrapper.find('.route-start-btn');
+    expect(startButton.exists()).toBe(true);
+    expect(startButton.text()).toContain(fr.routing.startNavigation);
+    expect(startButton.classes()).toContain('btn-primary');
+
+    await startButton.trigger('click');
+    expect(wrapper.emitted('start-navigation')).toHaveLength(1);
   });
 
   it('affiche l’état de chargement', () => {

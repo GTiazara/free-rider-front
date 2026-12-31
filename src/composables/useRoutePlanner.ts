@@ -6,6 +6,10 @@ import {
   applicableRouteAvoidOptions,
   createDefaultRouteAvoidOptions,
   isRouteAvoidApplicable,
+  isRouteTrafficApplicable,
+  ROUTE_AVOID_KEYS,
+  ROUTE_PROFILES,
+  type NavigationRoutingContext,
   type RouteAvoidKey,
   type RouteAvoidOptions,
   type RouteDestination,
@@ -36,6 +40,7 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
   const originMode = ref<RouteOriginMode>('center');
   const profile = ref<RouteProfile>(options.defaultProfile ?? 'car');
   const avoidOptions = ref<RouteAvoidOptions>(createDefaultRouteAvoidOptions());
+  const traffic = ref(false);
   const status = ref<RouteStatus>('idle');
   const routes = ref<RouteOption[]>([]);
   const selectedRouteId = ref<string | null>(null);
@@ -47,6 +52,7 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
   const selectedRoute = computed(
     () => routes.value.find(route => route.id === selectedRouteId.value) ?? null,
   );
+  const trafficApplicable = computed(() => isRouteTrafficApplicable(profile.value));
 
   function cancelPending() {
     requestSeq += 1;
@@ -87,6 +93,7 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
         profile: profile.value,
         alternatives,
         avoid: applicableRouteAvoidOptions(profile.value, avoidOptions.value),
+        traffic: isRouteTrafficApplicable(profile.value) ? traffic.value : false,
         signal: controller.signal,
       });
 
@@ -168,6 +175,19 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
     }
   }
 
+  function setTraffic(enabled: boolean) {
+    if (!isRouteTrafficApplicable(profile.value)) return;
+    if (traffic.value === enabled) return;
+    traffic.value = enabled;
+    if (
+      isOpen.value &&
+      destination.value &&
+      (originMode.value === 'user' || status.value !== 'idle')
+    ) {
+      void calculate();
+    }
+  }
+
   function setOriginMode(nextMode: RouteOriginMode) {
     if (nextMode === 'user' && !options.getUserLocation?.()) return;
     originMode.value = nextMode;
@@ -188,6 +208,17 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
     }
   }
 
+  function applyContext(context: NavigationRoutingContext) {
+    if (!context || !(ROUTE_PROFILES as readonly string[]).includes(context.profile)) return;
+    profile.value = context.profile;
+    const requested = createDefaultRouteAvoidOptions();
+    for (const key of ROUTE_AVOID_KEYS) {
+      requested[key] = context.avoid?.[key] === true;
+    }
+    avoidOptions.value = applicableRouteAvoidOptions(profile.value, requested);
+    traffic.value = isRouteTrafficApplicable(profile.value) && context.traffic === true;
+  }
+
   function close() {
     cancelPending();
     isOpen.value = false;
@@ -204,6 +235,8 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
     originMode: readonly(originMode),
     profile: readonly(profile),
     avoidOptions: readonly(avoidOptions),
+    traffic: readonly(traffic),
+    trafficApplicable,
     status: readonly(status),
     routes: readonly(routes),
     selectedRouteId: readonly(selectedRouteId),
@@ -212,9 +245,11 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
     open,
     setProfile,
     setAvoidOption,
+    setTraffic,
     setOriginMode,
     retry,
     selectRoute,
+    applyContext,
     close,
     dispose: cancelPending,
   };

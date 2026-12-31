@@ -6,6 +6,7 @@ import {
   formatDuration,
   formatEta,
   formatPlaceType,
+  formatSpeedKmh,
 } from './formatters';
 
 describe('formatters', () => {
@@ -66,6 +67,16 @@ describe('formatters', () => {
     expect(formatEta(3600, departure)).toBe('13:00');
     expect(formatEta(0, departure)).toBe('12:00');
     expect(formatEta(3600, new Date(2026, 0, 1, 23, 30, 0))).toBe('00:30');
+  });
+
+  it('formate la vitesse en km/h et retourne un tiret si absente ou invalide', () => {
+    expect(formatSpeedKmh(0)).toBe('0 km/h');
+    expect(formatSpeedKmh(10)).toBe('36 km/h');
+    expect(formatSpeedKmh(12.5)).toBe('45 km/h');
+    expect(formatSpeedKmh(null)).toBe(fr.routing.unavailableValue);
+    expect(formatSpeedKmh(undefined)).toBe(fr.routing.unavailableValue);
+    expect(formatSpeedKmh(-1)).toBe(fr.routing.unavailableValue);
+    expect(formatSpeedKmh(Number.NaN)).toBe(fr.routing.unavailableValue);
   });
 
   it('retourne un tiret pour une ETA invalide', () => {

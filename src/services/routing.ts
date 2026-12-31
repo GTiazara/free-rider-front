@@ -1,11 +1,14 @@
 import { fr } from '@/i18n/fr';
 import type { MapCoords } from '@/types/geo';
 import {
+  normalizeSpeedLimitKmh,
   ROUTE_AVOID_KEYS,
   ROUTE_PROFILES,
   type RouteAvoidOptions,
+  type RouteLane,
   type RouteOption,
   type RouteProfile,
+  type RouteStep,
   type RoutingResponse,
 } from '@/types/routing';
 
@@ -28,6 +31,7 @@ export interface CalculateRouteParams {
   profile: RouteProfile;
   alternatives?: number;
   avoid?: Partial<RouteAvoidOptions>;
+  traffic?: boolean;
   signal?: AbortSignal;
 }
 
@@ -43,6 +47,112 @@ function isValidLongitude(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= -180 && value <= 180;
 }
 
+function isNonNegativeNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function clampGeometryIndex(value: unknown, geometryLength: number): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const index = Math.trunc(value);
+  return Math.min(Math.max(0, geometryLength - 1), Math.max(0, index));
+}
+
+function normalizeLane(raw: unknown): RouteLane | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as { directions?: unknown; valid?: unknown; active?: unknown };
+  if (!Array.isArray(candidate.directions)) return null;
+  const directions: string[] = [];
+  for (const direction of candidate.directions) {
+    if (typeof direction !== 'string') continue;
+    const trimmed = direction.trim();
+    if (trimmed.length > 0) directions.push(trimmed);
+  }
+  if (directions.length === 0) return null;
+  return {
+    directions,
+    valid: candidate.valid === true,
+    active: candidate.active === true,
+  };
+}
+
+function normalizeStep(raw: unknown, index: number, geometryLength: number): RouteStep | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Record<string, unknown>;
+  const instruction =
+    typeof candidate.instruction === 'string' && candidate.instruction.trim().length > 0
+      ? candidate.instruction.trim()
+      : null;
+  if (!instruction) return null;
+
+  const verbalInstruction =
+    typeof candidate.verbalInstruction === 'string' && candidate.verbalInstruction.trim().length > 0
+      ? candidate.verbalInstruction.trim()
+      : instruction;
+
+  const streetNames = Array.isArray(candidate.streetNames)
+    ? candidate.streetNames
+        .filter((name): name is string => typeof name === 'string')
+        .map(name => name.trim())
+        .filter(name => name.length > 0)
+    : [];
+
+  const lanes: RouteLane[] = [];
+  if (Array.isArray(candidate.lanes)) {
+    for (const rawLane of candidate.lanes) {
+      const lane = normalizeLane(rawLane);
+      if (lane) lanes.push(lane);
+    }
+  }
+
+  const parsedStart = clampGeometryIndex(candidate.geometryIndex, geometryLength);
+  const parsedEnd = clampGeometryIndex(candidate.endGeometryIndex, geometryLength);
+  const geometryIndex = parsedStart ?? 0;
+  const endGeometryIndex = parsedEnd !== null && parsedEnd >= geometryIndex ? parsedEnd : geometryIndex;
+
+  const maneuverType =
+    typeof candidate.maneuverType === 'number' &&
+    Number.isInteger(candidate.maneuverType) &&
+    candidate.maneuverType >= 0
+      ? candidate.maneuverType
+      : 0;
+
+  const roundaboutExitCount =
+    typeof candidate.roundaboutExitCount === 'number' &&
+    Number.isInteger(candidate.roundaboutExitCount) &&
+    candidate.roundaboutExitCount >= 0
+      ? candidate.roundaboutExitCount
+      : null;
+
+  return {
+    index,
+    instruction,
+    verbalInstruction,
+    distanceMeters: isNonNegativeNumber(candidate.distanceMeters)
+      ? Math.round(candidate.distanceMeters)
+      : 0,
+    durationSeconds: isNonNegativeNumber(candidate.durationSeconds)
+      ? Math.round(candidate.durationSeconds)
+      : 0,
+    geometryIndex,
+    endGeometryIndex,
+    streetNames,
+    maneuverType,
+    roundaboutExitCount,
+    lanes,
+    speedLimitKmh: normalizeSpeedLimitKmh(candidate.speedLimitKmh),
+  };
+}
+
+function normalizeSteps(raw: unknown, geometryLength: number): RouteStep[] {
+  if (!Array.isArray(raw)) return [];
+  const steps: RouteStep[] = [];
+  for (const item of raw) {
+    const step = normalizeStep(item, steps.length, geometryLength);
+    if (step) steps.push(step);
+  }
+  return steps;
+}
+
 function normalizeRoute(raw: unknown): RouteOption | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as Partial<RouteOption>;
@@ -53,20 +163,8 @@ function normalizeRoute(raw: unknown): RouteOption | null {
   ) {
     return null;
   }
-  if (
-    typeof candidate.distanceMeters !== 'number' ||
-    !Number.isFinite(candidate.distanceMeters) ||
-    candidate.distanceMeters < 0
-  ) {
-    return null;
-  }
-  if (
-    typeof candidate.durationSeconds !== 'number' ||
-    !Number.isFinite(candidate.durationSeconds) ||
-    candidate.durationSeconds < 0
-  ) {
-    return null;
-  }
+  if (!isNonNegativeNumber(candidate.distanceMeters)) return null;
+  if (!isNonNegativeNumber(candidate.durationSeconds)) return null;
   if (!Array.isArray(candidate.geometry) || candidate.geometry.length === 0) return null;
 
   const geometry: MapCoords[] = [];
@@ -83,7 +181,12 @@ function normalizeRoute(raw: unknown): RouteOption | null {
     distanceMeters: candidate.distanceMeters,
     durationSeconds: candidate.durationSeconds,
     geometry,
+    steps: normalizeSteps(candidate.steps, geometry.length),
   };
+}
+
+export function normalizeRouteOption(raw: unknown): RouteOption | null {
+  return normalizeRoute(raw);
 }
 
 export function createRoutingClient(
@@ -107,6 +210,7 @@ export function createRoutingClient(
       for (const key of ROUTE_AVOID_KEYS) {
         url.searchParams.set(key, String(params.avoid?.[key] ?? false));
       }
+      url.searchParams.set('traffic', String(params.traffic ?? false));
 
       try {
         const response = await fetchImpl(url.toString(), {

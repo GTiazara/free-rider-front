@@ -1,0 +1,714 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fr } from '@/i18n/fr';
+import type { GeolocationAdapter } from '@/services/geolocation';
+import {
+  createNavigationStorage,
+  NAVIGATION_STORAGE_KEY,
+  type NavigationStorage,
+} from '@/services/navigationStorage';
+import { RoutingApiError, type RoutingClient } from '@/services/routing';
+import type { ScreenWakeLock } from '@/services/screenWakeLock';
+import type { VoiceGuidance } from '@/services/voiceGuidance';
+import type {
+  GeolocationSample,
+  GeolocationWatchCallback,
+  GeolocationWatchError,
+  GeolocationWatchErrorCallback,
+  MapCoords,
+} from '@/types/geo';
+import type { RouteDestination, RouteOption, RouteStep } from '@/types/routing';
+import { useNavigation, type NavigationRoutingContext } from './useNavigation';
+
+const A: MapCoords = { lat: 45.76, lon: 4.83 };
+const B: MapCoords = { lat: 45.765, lon: 4.83 };
+const C: MapCoords = { lat: 45.765, lon: 4.84 };
+
+const step0: RouteStep = {
+  index: 0,
+  instruction: 'Conduisez vers le nord',
+  verbalInstruction: 'Conduisez vers le nord',
+  distanceMeters: 556,
+  durationSeconds: 60,
+  geometryIndex: 0,
+  endGeometryIndex: 1,
+  streetNames: [],
+  maneuverType: 1,
+  roundaboutExitCount: null,
+  lanes: [],
+  speedLimitKmh: null,
+};
+
+const step1: RouteStep = {
+  index: 1,
+  instruction: 'Tournez à droite dans Rue X',
+  verbalInstruction: 'Tournez à droite dans Rue X',
+  distanceMeters: 782,
+  durationSeconds: 90,
+  geometryIndex: 1,
+  endGeometryIndex: 2,
+  streetNames: ['Rue X'],
+  maneuverType: 10,
+  roundaboutExitCount: null,
+  lanes: [{ directions: ['right'], valid: true, active: true }],
+  speedLimitKmh: null,
+};
+
+const route: RouteOption = {
+  id: 'primary',
+  profile: 'car',
+  distanceMeters: 1338,
+  durationSeconds: 150,
+  geometry: [A, B, C],
+  steps: [step0, step1],
+};
+
+const reroutedRoute: RouteOption = {
+  ...route,
+  id: 'reroute-1',
+  geometry: [{ lat: 45.762, lon: 4.845 }, { lat: 45.764, lon: 4.838 }, C],
+  steps: [
+    { ...step0, instruction: 'Rejoignez la rue principale', verbalInstruction: 'Rejoignez la rue principale' },
+    step1,
+  ],
+};
+
+const destination: RouteDestination = {
+  id: 'photon:N:1',
+  label: 'Place Bellecour',
+  subtitle: '69002 Lyon, France',
+  coords: C,
+};
+
+interface SetupOptions {
+  context?: Partial<NavigationRoutingContext>;
+  cooldownMs?: number;
+  storage?: NavigationStorage;
+  gpsStaleTimeoutMs?: number;
+  startTime?: number;
+}
+
+function setup(options: SetupOptions = {}) {
+  let onSample: GeolocationWatchCallback | null = null;
+  let onError: GeolocationWatchErrorCallback | undefined;
+  const remove = vi.fn();
+  const watchPosition = vi.fn<GeolocationAdapter['watchPosition']>((sample, error) => {
+    onSample = sample;
+    onError = error;
+    return { remove };
+  });
+  const getCurrentPosition = vi.fn<GeolocationAdapter['getCurrentPosition']>();
+  const geolocation: GeolocationAdapter = { getCurrentPosition, watchPosition };
+  const calculateRoute = vi.fn<RoutingClient['calculateRoute']>();
+  const routingClient: RoutingClient = { calculateRoute };
+  const voice = {
+    supported: true,
+    speak: vi.fn(),
+    cancel: vi.fn(),
+  } satisfies VoiceGuidance;
+  const wakeLock = {
+    supported: true,
+    acquire: vi.fn(),
+    release: vi.fn(),
+    dispose: vi.fn(),
+  } satisfies ScreenWakeLock;
+  let currentTime = options.startTime ?? 100_000;
+  const context: NavigationRoutingContext = {
+    profile: 'car',
+    avoid: { avoidHighways: false, avoidTolls: false, avoidFerries: false },
+    traffic: true,
+    ...options.context,
+  };
+  const navigation = useNavigation({
+    geolocation,
+    routingClient,
+    voice,
+    wakeLock,
+    storage: options.storage,
+    getRoutingContext: () => context,
+    now: () => currentTime,
+    rerouteCooldownMs: options.cooldownMs ?? 4000,
+    gpsStaleTimeoutMs: options.gpsStaleTimeoutMs,
+  });
+
+  function emitSample(overrides: Partial<GeolocationSample> = {}) {
+    onSample?.({
+      lat: A.lat,
+      lon: A.lon,
+      accuracy: 5,
+      heading: null,
+      speed: null,
+      timestamp: currentTime,
+      ...overrides,
+    });
+  }
+
+  function emitError(error: GeolocationWatchError) {
+    onError?.(error);
+  }
+
+  function pointOnAB(fraction: number): MapCoords {
+    return {
+      lat: A.lat + (B.lat - A.lat) * fraction,
+      lon: A.lon,
+    };
+  }
+
+  return {
+    navigation,
+    watchPosition,
+    remove,
+    calculateRoute,
+    voice,
+    wakeLock,
+    context,
+    emitSample,
+    emitError,
+    pointOnAB,
+    advanceTime: (ms: number) => {
+      currentTime += ms;
+    },
+    start: () => navigation.start({ route, destination }),
+  };
+}
+
+async function flushPromises() {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+class MemoryStorage implements Storage {
+  private readonly map = new Map<string, string>();
+
+  get length(): number {
+    return this.map.size;
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+
+  getItem(key: string): string | null {
+    return this.map.get(key) ?? null;
+  }
+
+  key(index: number): string | null {
+    return Array.from(this.map.keys())[index] ?? null;
+  }
+
+  removeItem(key: string): void {
+    this.map.delete(key);
+  }
+
+  setItem(key: string, value: string): void {
+    this.map.set(key, value);
+  }
+}
+
+function createTestStorage(throttleMs = 0) {
+  const raw = new MemoryStorage();
+  return {
+    raw,
+    navigationStorage: createNavigationStorage({ storage: raw, throttleMs }),
+  };
+}
+
+describe('useNavigation', () => {
+  const originalOnLine = navigator.onLine;
+
+  afterEach(() => {
+    vi.useRealTimers();
+    window.localStorage.clear();
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      value: originalOnLine,
+    });
+  });
+
+  it('démarre la navigation : suivi GPS, annonce de départ et progression de la position', () => {
+    const { navigation, watchPosition, voice, emitSample, start } = setup();
+
+    expect(navigation.isActive.value).toBe(false);
+    start();
+
+    expect(navigation.status.value).toBe('navigating');
+    expect(navigation.isActive.value).toBe(true);
+    expect(navigation.route.value).toEqual(route);
+    expect(navigation.destination.value).toEqual(destination);
+    expect(navigation.gpsPending.value).toBe(true);
+    expect(watchPosition).toHaveBeenCalledTimes(1);
+    expect(watchPosition.mock.calls[0][2]).toEqual({
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 1000,
+    });
+    expect(voice.speak).toHaveBeenCalledWith(step0.verbalInstruction, { interrupt: true });
+
+    emitSample({
+      lat: A.lat + 0.001,
+      lon: A.lon,
+      heading: 35,
+      speed: 12.5,
+      accuracy: 8,
+    });
+
+    expect(navigation.gpsPending.value).toBe(false);
+    expect(navigation.position.value).toEqual({ lat: A.lat + 0.001, lon: A.lon });
+    expect(navigation.heading.value).toBe(35);
+    expect(navigation.speedMetersPerSecond.value).toBe(12.5);
+    expect(navigation.accuracyMeters.value).toBe(8);
+    expect(navigation.progress.value?.progressMeters).toBeGreaterThan(100);
+    expect(navigation.progress.value?.remainingMeters).toBeLessThan(1300);
+  });
+
+  it('calcule le cap à partir du déplacement quand le GPS ne le fournit pas', () => {
+    const { navigation, emitSample, start } = setup();
+    start();
+    emitSample({ lat: A.lat, lon: A.lon, heading: null, speed: -1 });
+    expect(navigation.heading.value).toBeNull();
+    expect(navigation.speedMetersPerSecond.value).toBeNull();
+
+    emitSample({ lat: A.lat + 0.0002, lon: A.lon, heading: -1, speed: -3 });
+    expect(navigation.heading.value).toBeCloseTo(0, 1);
+    expect(navigation.speedMetersPerSecond.value).toBeNull();
+
+    emitSample({ lat: A.lat + 0.0002, lon: A.lon + 0.0002, heading: null });
+    expect(navigation.heading.value).toBeGreaterThan(80);
+    expect(navigation.heading.value).toBeLessThan(100);
+  });
+
+  it('annonce les seuils 500/200/50 m sans répétition et coupe la voix à la demande', () => {
+    const { navigation, voice, emitSample, pointOnAB, start } = setup();
+    start();
+    expect(voice.speak).toHaveBeenCalledTimes(1);
+
+    emitSample(pointOnAB(0.5));
+    expect(voice.speak).toHaveBeenCalledTimes(2);
+    expect(voice.speak.mock.calls[1][0]).toMatch(/^Dans 300 mètres, tournez à droite dans Rue X$/);
+    expect(voice.speak.mock.calls[1][1]).toEqual({ interrupt: true });
+
+    emitSample(pointOnAB(0.52));
+    expect(voice.speak).toHaveBeenCalledTimes(2);
+
+    emitSample(pointOnAB(0.75));
+    expect(voice.speak).toHaveBeenCalledTimes(3);
+    expect(voice.speak.mock.calls[2][0]).toMatch(/^Dans 150 mètres, tournez à droite dans Rue X$/);
+
+    navigation.toggleVoice();
+    expect(navigation.voiceEnabled.value).toBe(false);
+    expect(voice.cancel).toHaveBeenCalledTimes(1);
+
+    emitSample(pointOnAB(0.95));
+    expect(voice.speak).toHaveBeenCalledTimes(3);
+
+    navigation.setVoiceEnabled(true);
+    expect(navigation.voiceEnabled.value).toBe(true);
+    emitSample({ lat: C.lat, lon: C.lon });
+    expect(voice.speak).toHaveBeenCalledTimes(4);
+    expect(voice.speak.mock.calls[3][0]).toBe(fr.navigation.voice.arrival);
+  });
+
+  it('recalcule après deux relevés hors itinéraire confirmés, avec les paramètres courants', async () => {
+    const { navigation, calculateRoute, emitSample, advanceTime, start } = setup();
+    calculateRoute.mockResolvedValue([reroutedRoute]);
+    const far: MapCoords = { lat: 45.76, lon: 4.85 };
+    start();
+
+    emitSample({ ...far });
+    expect(navigation.status.value).toBe('navigating');
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    emitSample({ ...pointOnRoute(), lat: 45.762, lon: 4.83 });
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    emitSample({ ...far });
+    emitSample({ ...far, lat: far.lat + 0.0001 });
+    advanceTime(100);
+    // second relevé consécutif hors itinéraire
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    expect(navigation.status.value).toBe('recalculating');
+    expect(navigation.notice.value).toBe(fr.navigation.rerouting);
+    expect(calculateRoute.mock.calls[0][0]).toMatchObject({
+      from: { lat: far.lat + 0.0001, lon: far.lon },
+      to: destination.coords,
+      profile: 'car',
+      alternatives: 0,
+      avoid: { avoidHighways: false, avoidTolls: false, avoidFerries: false },
+      traffic: true,
+    });
+
+    await flushPromises();
+
+    expect(navigation.status.value).toBe('navigating');
+    expect(navigation.route.value).toEqual(reroutedRoute);
+    expect(navigation.rerouteCount.value).toBe(1);
+    expect(navigation.rerouteError.value).toBe('');
+    expect(navigation.notice.value).toBe(fr.navigation.rerouted);
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+  });
+
+  function pointOnRoute(): MapCoords {
+    return { lat: A.lat + 0.001, lon: A.lon };
+  }
+
+  it('force traffic=false pour les profils non motorisés lors du recalcul', async () => {
+    const { calculateRoute, emitSample, context, start } = setup({
+      context: { profile: 'bicycle', traffic: true },
+    });
+    calculateRoute.mockResolvedValue([reroutedRoute]);
+    const far: MapCoords = { lat: 45.76, lon: 4.85 };
+    start();
+    emitSample({ ...far });
+    emitSample({ ...far });
+    expect(context.profile).toBe('bicycle');
+    expect(calculateRoute.mock.calls[0][0]).toMatchObject({
+      profile: 'bicycle',
+      traffic: false,
+      alternatives: 0,
+    });
+  });
+
+  it('gère l’échec du recalcul, conserve l’ancien itinéraire et respecte la temporisation', async () => {
+    const { navigation, calculateRoute, emitSample, advanceTime, start } = setup();
+    calculateRoute.mockRejectedValue(
+      new RoutingApiError(fr.routing.errorTimeout, 'timeout', 504),
+    );
+    const far: MapCoords = { lat: 45.76, lon: 4.85 };
+    start();
+    emitSample({ ...far });
+    emitSample({ ...far });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    await flushPromises();
+
+    expect(navigation.status.value).toBe('navigating');
+    expect(navigation.route.value).toEqual(route);
+    expect(navigation.rerouteError.value).toBe(fr.routing.errorTimeout);
+    expect(navigation.rerouteCount.value).toBe(0);
+
+    emitSample({ ...far });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+
+    advanceTime(4000);
+    emitSample({ ...far });
+    expect(calculateRoute).toHaveBeenCalledTimes(2);
+    await flushPromises();
+  });
+
+  it('signale l’absence de réseau sans appeler le routage', async () => {
+    const { navigation, calculateRoute, emitSample, start } = setup();
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+    const far: MapCoords = { lat: 45.76, lon: 4.85 };
+    start();
+    emitSample({ ...far });
+    emitSample({ ...far });
+
+    expect(calculateRoute).not.toHaveBeenCalled();
+    expect(navigation.rerouteError.value).toBe(fr.navigation.rerouteOffline);
+    expect(navigation.status.value).toBe('navigating');
+  });
+
+  it('déclare l’arrivée, libère le suivi GPS et annonce la destination', () => {
+    const { navigation, remove, voice, wakeLock, emitSample, start } = setup();
+    start();
+    expect(wakeLock.acquire).toHaveBeenCalledTimes(1);
+    emitSample({ lat: C.lat, lon: C.lon });
+
+    expect(navigation.status.value).toBe('arrived');
+    expect(navigation.isActive.value).toBe(true);
+    expect(navigation.progress.value?.arrived).toBe(true);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(wakeLock.release).toHaveBeenCalledTimes(1);
+    expect(voice.speak).toHaveBeenLastCalledWith(fr.navigation.voice.arrival, { interrupt: true });
+
+    emitSample({ lat: A.lat, lon: A.lon });
+    expect(navigation.position.value).toEqual({ lat: C.lat, lon: C.lon });
+
+    navigation.stop();
+    expect(navigation.status.value).toBe('idle');
+    expect(navigation.route.value).toBeNull();
+    expect(navigation.position.value).toBeNull();
+    expect(voice.cancel).toHaveBeenCalled();
+  });
+
+  it('gère le refus GPS, la reprise sur relevé valide et Réessayer', () => {
+    const { navigation, watchPosition, remove, emitSample, emitError, start } = setup();
+    start();
+    expect(watchPosition).toHaveBeenCalledTimes(1);
+
+    emitError('denied');
+    expect(navigation.gpsError.value).toBe('denied');
+    expect(navigation.gpsPending.value).toBe(false);
+    expect(navigation.notice.value).toBe(fr.navigation.gpsDenied);
+    expect(navigation.status.value).toBe('navigating');
+    expect(remove).not.toHaveBeenCalled();
+
+    emitSample({ lat: A.lat, lon: A.lon });
+    expect(navigation.gpsError.value).toBeNull();
+    expect(navigation.notice.value).toBe('');
+
+    emitError('unavailable');
+    expect(navigation.gpsError.value).toBe('unavailable');
+    expect(navigation.notice.value).toBe(fr.navigation.gpsUnavailable);
+
+    navigation.retryGps();
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(watchPosition).toHaveBeenCalledTimes(2);
+    expect(navigation.gpsPending.value).toBe(true);
+    expect(navigation.gpsError.value).toBeNull();
+  });
+
+  it('maintient l’écran allumé pendant la navigation, le recalcul et le libère à l’arrêt', async () => {
+    const { navigation, calculateRoute, wakeLock, emitSample, start } = setup();
+    calculateRoute.mockReturnValue(new Promise(() => undefined));
+    const far: MapCoords = { lat: 45.76, lon: 4.85 };
+    start();
+    expect(wakeLock.acquire).toHaveBeenCalledTimes(1);
+    expect(wakeLock.release).not.toHaveBeenCalled();
+
+    emitSample({ ...far });
+    emitSample({ ...far });
+    expect(navigation.status.value).toBe('recalculating');
+    expect(wakeLock.release).not.toHaveBeenCalled();
+
+    navigation.stop();
+    expect(wakeLock.release).toHaveBeenCalledTimes(1);
+    expect(wakeLock.dispose).not.toHaveBeenCalled();
+  });
+
+  it('arrête la navigation, libère les ressources et ignore les relevés tardifs', () => {
+    const { navigation, remove, voice, wakeLock, emitSample, watchPosition, start } = setup();
+    start();
+    emitSample({ lat: A.lat, lon: A.lon });
+    navigation.stop();
+
+    expect(navigation.status.value).toBe('idle');
+    expect(navigation.isActive.value).toBe(false);
+    expect(navigation.progress.value).toBeNull();
+    expect(navigation.position.value).toBeNull();
+    expect(navigation.heading.value).toBeNull();
+    expect(navigation.notice.value).toBe('');
+    expect(navigation.rerouteError.value).toBe('');
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(wakeLock.release).toHaveBeenCalledTimes(1);
+    expect(voice.cancel).toHaveBeenCalled();
+
+    emitSample({ lat: B.lat, lon: B.lon });
+    expect(navigation.position.value).toBeNull();
+
+    navigation.dispose();
+    expect(watchPosition).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignore les relevés invalides et les erreurs hors navigation', () => {
+    const { navigation, emitSample, emitError, start } = setup();
+    emitError('denied');
+    expect(navigation.gpsError.value).toBeNull();
+
+    start();
+    emitSample({ lat: Number.NaN, lon: 4.83 });
+    emitSample({ lat: 95, lon: 4.83 });
+    expect(navigation.position.value).toBeNull();
+    expect(navigation.gpsPending.value).toBe(true);
+    expect(navigation.progress.value).toBeNull();
+  });
+
+  it('ne redéclenche pas de recalcul pendant qu’une requête est en cours ni après l’arrivée', async () => {
+    const { navigation, calculateRoute, emitSample, start } = setup();
+    let resolveRoute!: (value: RouteOption[]) => void;
+    calculateRoute.mockImplementation(
+      () =>
+        new Promise<RouteOption[]>(resolve => {
+          resolveRoute = resolve;
+        }),
+    );
+    const far: MapCoords = { lat: 45.76, lon: 4.85 };
+    start();
+    emitSample({ ...far });
+    emitSample({ ...far });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    emitSample({ ...far });
+    emitSample({ ...far });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+
+    resolveRoute([reroutedRoute]);
+    await flushPromises();
+    expect(navigation.status.value).toBe('navigating');
+    emitSample({ lat: C.lat, lon: C.lon });
+    expect(navigation.status.value).toBe('arrived');
+  });
+
+  it('filtre les relevés GPS imprécis, obsolètes, hors ordre ou incohérents', () => {
+    const base = 1_700_000_000_000;
+    const { navigation, emitSample, advanceTime, start } = setup({ startTime: base });
+    start();
+
+    // Précision insuffisante (> 150 m).
+    emitSample({ lat: A.lat, lon: A.lon, accuracy: 151, timestamp: base + 100 });
+    expect(navigation.position.value).toBeNull();
+    expect(navigation.gpsPending.value).toBe(true);
+
+    // Relevé trop ancien (> 15 s).
+    emitSample({ lat: A.lat, lon: A.lon, accuracy: 5, timestamp: base - 20_000 });
+    expect(navigation.position.value).toBeNull();
+
+    // Relevé valide.
+    emitSample({ lat: A.lat, lon: A.lon, accuracy: 5, timestamp: base + 100 });
+    expect(navigation.position.value).toEqual(A);
+    expect(navigation.accuracyMeters.value).toBe(5);
+
+    // Relevé reçu dans le désordre : ignoré.
+    emitSample({ lat: A.lat + 0.0005, lon: A.lon, timestamp: base + 50 });
+    expect(navigation.position.value).toEqual(A);
+
+    // Saut physique impossible (~2,2 km en 1 s) : ignoré.
+    advanceTime(1000);
+    emitSample({ lat: A.lat + 0.02, lon: A.lon, timestamp: base + 1100 });
+    expect(navigation.position.value).toEqual(A);
+
+    // 1000 km/h (≈ 278 m/s) : accepté, vitesse dérivée du déplacement.
+    advanceTime(2600);
+    emitSample({
+      lat: A.lat + 0.009,
+      lon: A.lon,
+      accuracy: 5,
+      speed: null,
+      timestamp: base + 3700,
+    });
+    expect(navigation.position.value).toEqual({ lat: A.lat + 0.009, lon: A.lon });
+    expect(navigation.speedMetersPerSecond.value).not.toBeNull();
+    expect(navigation.speedMetersPerSecond.value!).toBeGreaterThan(270);
+    expect(navigation.speedMetersPerSecond.value!).toBeLessThan(285);
+    expect(navigation.gpsPending.value).toBe(false);
+    expect(navigation.gpsStale.value).toBe(false);
+    navigation.stop();
+  });
+
+  it('signale un GPS obsolète après le délai sans relevé puis le réinitialise', () => {
+    vi.useFakeTimers();
+    const { navigationStorage } = createTestStorage();
+    const { navigation, emitSample, emitError, start } = setup({
+      storage: navigationStorage,
+      gpsStaleTimeoutMs: 2000,
+    });
+    start();
+    expect(navigation.gpsStale.value).toBe(false);
+    expect(navigation.gpsPending.value).toBe(true);
+
+    vi.advanceTimersByTime(1999);
+    expect(navigation.gpsStale.value).toBe(false);
+
+    vi.advanceTimersByTime(1);
+    expect(navigation.gpsStale.value).toBe(true);
+    expect(navigation.gpsPending.value).toBe(false);
+    expect(navigation.notice.value).toBe(fr.navigation.gpsStale);
+
+    emitSample({ lat: A.lat, lon: A.lon });
+    expect(navigation.gpsStale.value).toBe(false);
+    expect(navigation.notice.value).toBe('');
+
+    vi.advanceTimersByTime(2000);
+    expect(navigation.gpsStale.value).toBe(true);
+
+    emitError('denied');
+    expect(navigation.gpsStale.value).toBe(false);
+    expect(navigation.gpsError.value).toBe('denied');
+    expect(navigation.notice.value).toBe(fr.navigation.gpsDenied);
+    vi.advanceTimersByTime(5000);
+    expect(navigation.gpsStale.value).toBe(false);
+    navigation.stop();
+  });
+
+  it('détecte l’arrivée par dépassement à haute vitesse et efface la navigation persistée', () => {
+    const { raw, navigationStorage } = createTestStorage();
+    const { navigation, emitSample, remove, start } = setup({ storage: navigationStorage });
+    start();
+    expect(raw.getItem(NAVIGATION_STORAGE_KEY)).not.toBeNull();
+
+    const pastC = { lat: C.lat, lon: C.lon + 0.001 };
+    emitSample({ ...pastC, speed: 277.8, heading: 90, timestamp: 100_000 });
+
+    expect(navigation.status.value).toBe('arrived');
+    expect(navigation.progress.value?.arrived).toBe(true);
+    expect(navigation.progress.value?.remainingMeters).toBe(0);
+    expect(navigation.progress.value?.progressRatio).toBe(1);
+    expect(navigation.progress.value?.offRoute).toBe(false);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(raw.getItem(NAVIGATION_STORAGE_KEY)).toBeNull();
+  });
+
+  it('persiste la navigation, la restaure après rafraîchissement et l’efface à l’arrêt', () => {
+    const { raw, navigationStorage } = createTestStorage();
+    const first = setup({
+      storage: navigationStorage,
+      context: {
+        profile: 'motorcycle',
+        avoid: { avoidHighways: true, avoidTolls: false, avoidFerries: false },
+        traffic: true,
+      },
+    });
+    first.start();
+    first.emitSample({
+      lat: A.lat + 0.001,
+      lon: A.lon,
+      heading: 35,
+      speed: 12.5,
+      accuracy: 7,
+      timestamp: 100_000,
+    });
+    expect(raw.getItem(NAVIGATION_STORAGE_KEY)).not.toBeNull();
+
+    // Un démontage (changement d'onglet) conserve la navigation persistée.
+    first.navigation.dispose();
+    expect(raw.getItem(NAVIGATION_STORAGE_KEY)).not.toBeNull();
+
+    const second = setup({ storage: navigationStorage });
+    expect(second.navigation.status.value).toBe('idle');
+    const restored = second.navigation.restore();
+    expect(restored).not.toBeNull();
+    expect(restored?.context).toEqual({
+      profile: 'motorcycle',
+      avoid: { avoidHighways: true, avoidTolls: false, avoidFerries: false },
+      traffic: true,
+    });
+    expect(second.navigation.status.value).toBe('navigating');
+    expect(second.navigation.route.value).toEqual(route);
+    expect(second.navigation.destination.value).toEqual(destination);
+    expect(second.navigation.position.value).toEqual({ lat: A.lat + 0.001, lon: A.lon });
+    expect(second.navigation.heading.value).toBe(35);
+    expect(second.navigation.speedMetersPerSecond.value).toBe(12.5);
+    expect(second.navigation.accuracyMeters.value).toBe(7);
+    expect(second.navigation.progress.value).not.toBeNull();
+    expect(second.watchPosition).toHaveBeenCalledTimes(1);
+    expect(second.wakeLock.acquire).toHaveBeenCalledTimes(1);
+
+    // Une seconde restauration pendant la navigation est ignorée.
+    expect(second.navigation.restore()).toBeNull();
+
+    second.navigation.stop();
+    expect(second.navigation.status.value).toBe('idle');
+    expect(raw.getItem(NAVIGATION_STORAGE_KEY)).toBeNull();
+    expect(setup({ storage: navigationStorage }).navigation.restore()).toBeNull();
+  });
+
+  it('diffère les écritures rapprochées et les force au pagehide', () => {
+    const { raw, navigationStorage } = createTestStorage(1000);
+    const { navigation, emitSample, advanceTime, start } = setup({
+      storage: navigationStorage,
+    });
+    start();
+    advanceTime(100);
+    emitSample({ lat: A.lat + 0.001, lon: A.lon, timestamp: 100_100 });
+
+    // L'écriture rapprochée est encore en attente : le stockage garde l'état initial.
+    expect(navigationStorage.load(100_100)?.position).toBeNull();
+
+    window.dispatchEvent(new Event('pagehide'));
+    expect(navigationStorage.load(100_100)?.position).toEqual({
+      lat: A.lat + 0.001,
+      lon: A.lon,
+    });
+
+    navigation.stop();
+    expect(raw.getItem(NAVIGATION_STORAGE_KEY)).toBeNull();
+  });
+});

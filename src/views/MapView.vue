@@ -13,11 +13,14 @@ import {
   X,
 } from 'lucide-vue-next';
 import MapCanvas from '@/components/map/MapCanvas.vue';
+import NavigationInstructionCard from '@/components/navigation/NavigationInstructionCard.vue';
+import NavigationPanel from '@/components/navigation/NavigationPanel.vue';
 import RoutePlannerPanel from '@/components/routing/RoutePlannerPanel.vue';
 import AddressSearchBar from '@/components/search/AddressSearchBar.vue';
 import PlaceSummarySheet from '@/components/search/PlaceSummarySheet.vue';
 import { useAddressSearch } from '@/composables/useAddressSearch';
 import { useMapState } from '@/composables/useMapState';
+import { useNavigation } from '@/composables/useNavigation';
 import { useRoutePlanner } from '@/composables/useRoutePlanner';
 import { APP_VERSION, formatAppVersion } from '@/config/appVersion';
 import { getMapConfig } from '@/config/mapConfig';
@@ -25,8 +28,16 @@ import { fr } from '@/i18n/fr';
 import { createGeocodingClient } from '@/services/geocoding';
 import { createGeolocationAdapter } from '@/services/geolocation';
 import { createRoutingClient } from '@/services/routing';
-import type { GeocodingPlace, MapStatus, MapViewportState } from '@/types/geo';
-import type { RouteAvoidKey, RouteOriginMode, RouteProfile } from '@/types/routing';
+import { createVoiceGuidance } from '@/services/voiceGuidance';
+import type { GeocodingPlace, MapCoords, MapStatus, MapViewportState } from '@/types/geo';
+import {
+  applicableRouteAvoidOptions,
+  isRouteTrafficApplicable,
+  type RouteAvoidKey,
+  type RouteOption,
+  type RouteOriginMode,
+  type RouteProfile,
+} from '@/types/routing';
 
 const config = getMapConfig();
 const appVersionText = formatAppVersion();
@@ -50,11 +61,88 @@ const routePlanner = useRoutePlanner({
   getUserLocation: () => mapState.userLocation.value,
 });
 
+const navigation = useNavigation({
+  geolocation: geoAdapter,
+  routingClient,
+  voice: createVoiceGuidance(),
+  getRoutingContext: () => {
+    const profile = routePlanner.profile.value;
+    return {
+      profile,
+      avoid: applicableRouteAvoidOptions(profile, routePlanner.avoidOptions.value),
+      traffic: isRouteTrafficApplicable(profile) && routePlanner.traffic.value,
+    };
+  },
+});
+
+const navigationActive = computed(() => navigation.isActive.value);
+const navigationFollowing = ref(true);
+
+const displayedRoutes = computed<readonly RouteOption[]>(() => {
+  if (navigationActive.value && navigation.route.value) {
+    return [navigation.route.value];
+  }
+  return routePlanner.routes.value;
+});
+
+const displayedRouteId = computed<string | null>(() => {
+  if (navigationActive.value && navigation.route.value) {
+    return navigation.route.value.id;
+  }
+  return routePlanner.selectedRouteId.value;
+});
+
+const displayedRouteOriginMode = computed<RouteOriginMode>(() =>
+  navigationActive.value ? 'user' : routePlanner.originMode.value,
+);
+
+const displayedUserLocation = computed<MapCoords | null>(() => {
+  if (navigationActive.value) return navigation.position.value;
+  return mapState.userLocation.value ?? null;
+});
+
+const navigationDestinationLabel = computed(
+  () => navigation.destination.value?.label ?? routePlanner.destination.value?.label ?? '',
+);
+
 const mapRef = ref<InstanceType<typeof MapCanvas> | null>(null);
 const placeAnchorEl = ref<HTMLElement | null>(null);
 const placeSheetHeight = ref(0);
+const placeSheetWidth = ref(0);
 let sheetObserver: ResizeObserver | null = null;
+const routePlannerOpen = computed(
+  () => routePlanner.isOpen.value && Boolean(routePlanner.destination.value),
+);
+const desktopMedia =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(min-width: 768px)')
+    : null;
+const isWideViewport = ref(desktopMedia?.matches ?? false);
+const routeSidebarActive = computed(() => isWideViewport.value && routePlannerOpen.value);
+const routePaddingBottom = computed(() =>
+  routeSidebarActive.value ? 40 : placeSheetHeight.value + 40,
+);
+const routePaddingRight = computed(() =>
+  routeSidebarActive.value ? Math.ceil(placeSheetWidth.value) + 36 : 28,
+);
+
+function handleWideViewportChange(event: MediaQueryListEvent) {
+  isWideViewport.value = event.matches;
+}
+const navInstructionAnchorEl = ref<HTMLElement | null>(null);
+const navPanelAnchorEl = ref<HTMLElement | null>(null);
+const navInstructionHeight = ref(0);
+const navPanelHeight = ref(0);
+let navInstructionObserver: ResizeObserver | null = null;
+let navPanelObserver: ResizeObserver | null = null;
 const bearing = ref(mapState.viewport.value.bearing);
+
+const navigationPadding = computed(() => ({
+  top: Math.round(navInstructionHeight.value + 20),
+  bottom: Math.round(navPanelHeight.value + 20),
+  left: 28,
+  right: 28,
+}));
 
 watch(
   placeAnchorEl,
@@ -62,15 +150,55 @@ watch(
     sheetObserver?.disconnect();
     if (!el) {
       placeSheetHeight.value = 0;
+      placeSheetWidth.value = 0;
       return;
     }
-    placeSheetHeight.value = el.getBoundingClientRect().height;
+    const rect = el.getBoundingClientRect();
+    placeSheetHeight.value = rect.height;
+    placeSheetWidth.value = rect.width;
     if (typeof ResizeObserver !== 'undefined') {
       sheetObserver = new ResizeObserver(entries => {
         const entry = entries[0];
-        if (entry) placeSheetHeight.value = entry.target.getBoundingClientRect().height;
+        if (!entry) return;
+        const nextRect = entry.target.getBoundingClientRect();
+        placeSheetHeight.value = nextRect.height;
+        placeSheetWidth.value = nextRect.width;
       });
       sheetObserver.observe(el);
+    }
+  },
+  { flush: 'post' },
+);
+
+watch(
+  navInstructionAnchorEl,
+  el => {
+    navInstructionObserver?.disconnect();
+    navInstructionObserver = null;
+    navInstructionHeight.value = el ? el.getBoundingClientRect().height : 0;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      navInstructionObserver = new ResizeObserver(entries => {
+        const entry = entries[0];
+        if (entry) navInstructionHeight.value = entry.target.getBoundingClientRect().height;
+      });
+      navInstructionObserver.observe(el);
+    }
+  },
+  { flush: 'post' },
+);
+
+watch(
+  navPanelAnchorEl,
+  el => {
+    navPanelObserver?.disconnect();
+    navPanelObserver = null;
+    navPanelHeight.value = el ? el.getBoundingClientRect().height : 0;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      navPanelObserver = new ResizeObserver(entries => {
+        const entry = entries[0];
+        if (entry) navPanelHeight.value = entry.target.getBoundingClientRect().height;
+      });
+      navPanelObserver.observe(el);
     }
   },
   { flush: 'post' },
@@ -107,7 +235,10 @@ const gpsBadgeLabel = computed(() => {
 });
 
 const showLoadingPill = computed(
-  () => mapState.mapStatus.value === 'loading' && !search.isOpen.value,
+  () =>
+    mapState.mapStatus.value === 'loading' &&
+    !search.isOpen.value &&
+    !navigationActive.value,
 );
 
 function handleMapStatus(status: MapStatus) {
@@ -188,6 +319,33 @@ function handleSelectRoute(routeId: string) {
   routePlanner.selectRoute(routeId);
 }
 
+function handleSetRouteTraffic(enabled: boolean) {
+  routePlanner.setTraffic(enabled);
+}
+
+function handleStartNavigation() {
+  const route = routePlanner.selectedRoute.value ?? routePlanner.routes.value[0] ?? null;
+  const destination = routePlanner.destination.value;
+  if (!route || !destination) return;
+  search.closeDropdown();
+  navigationFollowing.value = true;
+  navigation.start({ route, destination });
+}
+
+function handleStopNavigation() {
+  navigationFollowing.value = true;
+  navigation.stop();
+}
+
+function handleNavigationFollowChange(following: boolean) {
+  navigationFollowing.value = following;
+}
+
+function handleRecenterNavigation() {
+  navigationFollowing.value = true;
+  mapRef.value?.recenterNavigation();
+}
+
 function handleOnlineChange() {
   const online = navigator.onLine;
   mapState.setNetworkOnline(online);
@@ -203,15 +361,27 @@ onIonViewDidEnter(() => {
 onMounted(() => {
   window.addEventListener('online', handleOnlineChange);
   window.addEventListener('offline', handleOnlineChange);
+  desktopMedia?.addEventListener('change', handleWideViewportChange);
+  const restored = navigation.restore();
+  if (restored) {
+    navigationFollowing.value = true;
+    routePlanner.applyContext(restored.context);
+  }
 });
 
 onBeforeUnmount(() => {
   sheetObserver?.disconnect();
   sheetObserver = null;
+  navInstructionObserver?.disconnect();
+  navInstructionObserver = null;
+  navPanelObserver?.disconnect();
+  navPanelObserver = null;
   search.dispose();
   routePlanner.dispose();
+  navigation.dispose();
   window.removeEventListener('online', handleOnlineChange);
   window.removeEventListener('offline', handleOnlineChange);
+  desktopMedia?.removeEventListener('change', handleWideViewportChange);
 });
 </script>
 
@@ -220,26 +390,36 @@ onBeforeUnmount(() => {
     <IonContent :scroll-y="false">
       <div
         class="map-stage"
-        :style="{ '--place-sheet-h': `${placeSheetHeight}px` }"
+        :style="{
+          '--place-sheet-h': `${placeSheetHeight}px`,
+          '--nav-panel-h': `${navPanelHeight}px`,
+        }"
       >
         <MapCanvas
           ref="mapRef"
           class="map-layer"
           :style-url="config.mapStyleUrl"
           :initial-viewport="mapState.viewport.value"
-          :user-location="mapState.userLocation.value"
+          :user-location="displayedUserLocation"
           :selected-place="mapState.selectedPlace.value"
-          :routes="routePlanner.routes.value"
-          :selected-route-id="routePlanner.selectedRouteId.value"
-          :route-origin-mode="routePlanner.originMode.value"
-          :route-padding-bottom="placeSheetHeight + 40"
+          :routes="displayedRoutes"
+          :selected-route-id="displayedRouteId"
+          :route-origin-mode="displayedRouteOriginMode"
+          :route-padding-bottom="routePaddingBottom"
+          :route-padding-right="routePaddingRight"
+          :navigation-active="navigationActive"
+          :navigation-position="navigation.position.value"
+          :navigation-heading="navigation.heading.value"
+          :navigation-speed-meters-per-second="navigation.speedMetersPerSecond.value"
+          :navigation-padding="navigationPadding"
           @status-change="handleMapStatus"
           @viewport-change="handleViewportChange"
           @bearing-change="handleBearingChange"
+          @navigation-follow-change="handleNavigationFollowChange"
         />
 
         <!-- Bandeau supérieur flottant : identité compacte + recherche + états séparés -->
-        <header class="map-overlay top-hud">
+        <header v-if="!navigationActive" class="map-overlay top-hud">
           <div class="top-row">
             <div class="hud-card brand-pill">
               <span class="brand-mark" aria-hidden="true">
@@ -331,12 +511,12 @@ onBeforeUnmount(() => {
           </div>
         </header>
 
-        <span class="hud-card mobile-version" :title="appVersionLabel">
+        <span v-if="!navigationActive" class="hud-card mobile-version" :title="appVersionLabel">
           <span class="sr-only">{{ fr.version.label }} </span>{{ appVersionText }}
         </span>
 
         <!-- Dock d'actions rapides vertical (style GeoPinpoint .action-shortcuts) -->
-        <nav class="map-overlay map-dock" aria-label="Contrôles de la carte">
+        <nav v-if="!navigationActive" class="map-overlay map-dock" aria-label="Contrôles de la carte">
           <button
             type="button"
             class="dock-btn"
@@ -401,9 +581,10 @@ onBeforeUnmount(() => {
         <!-- Fiche synthétique du lieu sélectionné (bottom-sheet mobile / carte flottante desktop) -->
         <Transition name="hud">
           <div
-            v-if="mapState.selectedPlace.value"
+            v-if="mapState.selectedPlace.value && !navigationActive"
             ref="placeAnchorEl"
             class="map-overlay place-anchor"
+            :class="{ 'place-anchor--route': routePlannerOpen }"
           >
             <RoutePlannerPanel
               v-if="routePlanner.isOpen.value && routePlanner.destination.value"
@@ -411,6 +592,7 @@ onBeforeUnmount(() => {
               :status="routePlanner.status.value"
               :profile="routePlanner.profile.value"
               :avoid-options="routePlanner.avoidOptions.value"
+              :traffic="routePlanner.traffic.value"
               :routes="routePlanner.routes.value"
               :selected-route-id="routePlanner.selectedRouteId.value"
               :origin-mode="routePlanner.originMode.value"
@@ -419,8 +601,10 @@ onBeforeUnmount(() => {
               @close="handleCloseRoutePlanner"
               @select-profile="handleSelectRouteProfile"
               @set-avoid="handleSetRouteAvoidOption"
+              @set-traffic="handleSetRouteTraffic"
               @select-origin="handleSelectRouteOrigin"
               @select-route="handleSelectRoute"
+              @start-navigation="handleStartNavigation"
               @retry="routePlanner.retry"
             />
             <PlaceSummarySheet
@@ -431,6 +615,62 @@ onBeforeUnmount(() => {
             />
           </div>
         </Transition>
+
+        <!-- Guidage GPS actif : instruction en haut, tableau de bord en bas -->
+        <div
+          v-if="navigationActive"
+          ref="navInstructionAnchorEl"
+          class="map-overlay nav-instruction-anchor"
+        >
+          <NavigationInstructionCard
+            :status="navigation.status.value"
+            :progress="navigation.progress.value"
+            :voice-enabled="navigation.voiceEnabled.value"
+            :destination-label="navigationDestinationLabel"
+            @toggle-voice="navigation.toggleVoice"
+          />
+        </div>
+
+        <Transition name="hud">
+          <div
+            v-if="navigationActive && !navigationFollowing"
+            class="map-overlay nav-recenter-anchor"
+          >
+            <button
+              type="button"
+              class="nav-recenter-btn"
+              :title="fr.navigation.recenterAriaLabel"
+              :aria-label="fr.navigation.recenterAriaLabel"
+              @click="handleRecenterNavigation"
+            >
+              <LocateFixed :size="17" aria-hidden="true" />
+              <span>{{ fr.navigation.recenter }}</span>
+            </button>
+          </div>
+        </Transition>
+
+        <div
+          v-if="navigationActive"
+          ref="navPanelAnchorEl"
+          class="map-overlay nav-panel-anchor"
+        >
+          <NavigationPanel
+            :status="navigation.status.value"
+            :progress="navigation.progress.value"
+            :speed-meters-per-second="navigation.speedMetersPerSecond.value"
+            :destination-label="navigationDestinationLabel"
+            :route-distance-meters="navigation.route.value?.distanceMeters ?? 0"
+            :route-duration-seconds="navigation.route.value?.durationSeconds ?? 0"
+            :gps-error="navigation.gpsError.value"
+            :gps-pending="navigation.gpsPending.value"
+            :gps-stale="navigation.gpsStale.value"
+            :notice="navigation.notice.value"
+            :reroute-error="navigation.rerouteError.value"
+            :offline="!mapState.networkOnline.value"
+            @stop="handleStopNavigation"
+            @retry-gps="navigation.retryGps"
+          />
+        </div>
       </div>
     </IonContent>
   </IonPage>
@@ -639,6 +879,71 @@ onBeforeUnmount(() => {
   z-index: 30;
 }
 
+.nav-instruction-anchor {
+  top: max(10px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(520px, calc(100% - 24px));
+  z-index: 45;
+}
+
+.nav-panel-anchor {
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  width: min(680px, calc(100% - 24px));
+  z-index: 45;
+}
+
+.nav-recenter-anchor {
+  right: 16px;
+  bottom: calc(var(--nav-panel-h, 0px) + 26px);
+  z-index: 46;
+  transition: bottom 0.18s ease;
+}
+
+.nav-recenter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 42px;
+  padding: 9px 15px;
+  border: 1px solid rgba(13, 148, 136, 0.4);
+  border-radius: 999px;
+  background: var(--primary);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 750;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-shadow: 0 6px 16px rgba(13, 148, 136, 0.3);
+  pointer-events: auto;
+  transition: background 0.15s ease;
+}
+
+.nav-recenter-btn:hover {
+  background: var(--primary-strong);
+}
+
+@media (min-width: 768px) {
+  .place-anchor--route {
+    top: 84px;
+    bottom: 16px;
+    left: auto;
+    right: 16px;
+    transform: none;
+    width: min(420px, calc(100% - 32px));
+    display: flex;
+    flex-direction: column;
+  }
+
+  .place-anchor--route :deep(.route-planner) {
+    flex: 1;
+    min-height: 0;
+    max-height: 100%;
+  }
+}
+
 @media (max-width: 960px) {
   .status-pills {
     display: none;
@@ -701,6 +1006,26 @@ onBeforeUnmount(() => {
 
   .loading-pill {
     top: 66px;
+  }
+
+  .nav-instruction-anchor {
+    left: 10px;
+    right: 10px;
+    width: auto;
+    transform: none;
+  }
+
+  .nav-panel-anchor {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    width: auto;
+    transform: none;
+  }
+
+  .nav-recenter-anchor {
+    right: 10px;
+    bottom: calc(var(--nav-panel-h, 0px) + 20px);
   }
 }
 </style>

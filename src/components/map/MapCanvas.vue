@@ -5,6 +5,14 @@ import type { GeoJSON } from 'geojson';
 import { fr } from '@/i18n/fr';
 import type { GeocodingPlace, MapCoords, MapStatus, MapViewportState } from '@/types/geo';
 import type { RouteOption, RouteOriginMode } from '@/types/routing';
+import { haversineDistanceMeters, normalizeBearing } from '@/utils/navigation';
+import {
+  computeSmoothingDurationMs,
+  createNavigationPose,
+  easeOutCubic,
+  interpolateNavigationPose,
+  type NavigationPose,
+} from '@/utils/navigationSmoothing';
 import { buildRouteFeatureCollection, collectRoutePoints } from '@/utils/routeGeometry';
 
 const ROUTE_SOURCE_ID = 'fr-routes';
@@ -23,12 +31,33 @@ const props = withDefaults(
     selectedRouteId?: string | null;
     routeOriginMode?: RouteOriginMode;
     routePaddingBottom?: number;
+    routePaddingRight?: number;
+    navigationActive?: boolean;
+    navigationPosition?: MapCoords | null;
+    navigationHeading?: number | null;
+    navigationSpeedMetersPerSecond?: number | null;
+    navigationZoom?: number;
+    navigationPitch?: number;
+    navigationPadding?: {
+      top?: number;
+      right?: number;
+      bottom?: number;
+      left?: number;
+    } | null;
   }>(),
   {
     routes: () => [],
     selectedRouteId: null,
     routeOriginMode: 'center',
     routePaddingBottom: 320,
+    routePaddingRight: 28,
+    navigationActive: false,
+    navigationPosition: null,
+    navigationHeading: null,
+    navigationSpeedMetersPerSecond: null,
+    navigationZoom: 17,
+    navigationPitch: 52,
+    navigationPadding: null,
   },
 );
 
@@ -36,6 +65,7 @@ const emit = defineEmits<{
   (e: 'statusChange', status: MapStatus): void;
   (e: 'viewportChange', viewport: MapViewportState): void;
   (e: 'bearingChange', bearing: number): void;
+  (e: 'navigationFollowChange', following: boolean): void;
 }>();
 
 const container = ref<HTMLDivElement | null>(null);
@@ -48,8 +78,55 @@ let hasLoadedOnce = false;
 let styleReady = false;
 let tileErrorCount = 0;
 let fitFrame: number | null = null;
+// Suivi automatique de la caméra de navigation : suspendu dès que l'utilisateur
+// déplace ou zoome lui-même la carte, réactivé par Recentrer ou au redémarrage.
+let navigationFollowing = true;
+// Pose de navigation lissée (position, cap, zoom) interpolée à chaque frame :
+// le marqueur et la caméra partagent exactement la même pose, sans saut.
+let renderedPose: NavigationPose | null = null;
+let poseFrame: number | null = null;
+let poseAnimationFrom: NavigationPose | null = null;
+let poseAnimationTo: NavigationPose | null = null;
+let poseAnimationStart = 0;
+let poseAnimationDuration = 0;
 
-function updateUserMarker(coords: MapCoords | null) {
+function currentUserCoords(): MapCoords | null {
+  if (props.navigationActive) {
+    if (renderedPose) return { lat: renderedPose.lat, lon: renderedPose.lon };
+    if (props.navigationPosition) return props.navigationPosition;
+  }
+  return props.userLocation;
+}
+
+function createUserMarkerElement(): HTMLDivElement {
+  const el = document.createElement('div');
+  el.className = 'fr-user-marker';
+  el.setAttribute('aria-label', fr.status.gpsActive);
+  const arrow = document.createElement('span');
+  arrow.className = 'fr-user-marker-arrow';
+  arrow.setAttribute('aria-hidden', 'true');
+  el.appendChild(arrow);
+  return el;
+}
+
+function syncUserMarkerMode(headingOverride?: number | null) {
+  if (!userMarker) return;
+  const el = userMarker.getElement();
+  el.classList.toggle('fr-user-marker--navigating', props.navigationActive);
+  const arrow = el.querySelector<HTMLElement>('.fr-user-marker-arrow');
+  if (!arrow) return;
+  const headingSource = headingOverride !== undefined ? headingOverride : props.navigationHeading;
+  const heading =
+    typeof headingSource === 'number' && Number.isFinite(headingSource)
+      ? normalizeBearing(headingSource)
+      : 0;
+  arrow.style.transform = `rotate(${heading}deg)`;
+}
+
+function updateUserMarker(
+  coords: MapCoords | null = currentUserCoords(),
+  headingOverride?: number | null,
+) {
   if (!map) return;
   if (!coords) {
     userMarker?.remove();
@@ -57,14 +134,158 @@ function updateUserMarker(coords: MapCoords | null) {
     return;
   }
   if (!userMarker) {
-    const el = document.createElement('div');
-    el.className = 'fr-user-marker';
-    el.setAttribute('aria-label', fr.status.gpsActive);
-    userMarker = new maplibregl.Marker({ element: el })
+    userMarker = new maplibregl.Marker({ element: createUserMarkerElement() })
       .setLngLat([coords.lon, coords.lat])
       .addTo(map);
   } else {
     userMarker.setLngLat([coords.lon, coords.lat]);
+  }
+  syncUserMarkerMode(headingOverride);
+}
+
+function setNavigationFollowing(following: boolean) {
+  if (navigationFollowing === following) return;
+  navigationFollowing = following;
+  emit('navigationFollowChange', following);
+}
+
+function handleUserCameraInteraction(event?: { originalEvent?: unknown }) {
+  if (!props.navigationActive) return;
+  // `originalEvent` n'est renseigné que pour les gestes utilisateur ; les
+  // `jumpTo`/`fitBounds` programmatiques ne doivent pas suspendre le suivi.
+  if (!event?.originalEvent) return;
+  setNavigationFollowing(false);
+}
+
+function navigationPaddingValues() {
+  return {
+    top: Math.max(0, props.navigationPadding?.top ?? 148),
+    right: Math.max(0, props.navigationPadding?.right ?? 28),
+    bottom: Math.max(0, props.navigationPadding?.bottom ?? 220),
+    left: Math.max(0, props.navigationPadding?.left ?? 28),
+  };
+}
+
+function currentTimeMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function applyCameraPose(pose: NavigationPose) {
+  if (!map || !props.navigationActive) return;
+  map.jumpTo({
+    center: [pose.lon, pose.lat],
+    zoom: pose.zoom,
+    pitch: props.navigationPitch,
+    bearing: pose.heading,
+    padding: navigationPaddingValues(),
+  });
+}
+
+function applyRenderedPose(pose: NavigationPose) {
+  renderedPose = pose;
+  if (props.navigationActive) {
+    if (navigationFollowing) applyCameraPose(pose);
+    updateUserMarker({ lat: pose.lat, lon: pose.lon }, pose.heading);
+  } else {
+    updateUserMarker({ lat: pose.lat, lon: pose.lon }, pose.heading);
+  }
+}
+
+function resolveTargetPose(): NavigationPose | null {
+  if (!props.navigationActive) return null;
+  const position = props.navigationPosition ?? props.userLocation;
+  if (!position || !Number.isFinite(position.lat) || !Number.isFinite(position.lon)) return null;
+  const mapBearing = map && Number.isFinite(map.getBearing()) ? map.getBearing() : 0;
+  const fallbackHeading = renderedPose?.heading ?? mapBearing;
+  return createNavigationPose(
+    position,
+    props.navigationHeading,
+    props.navigationSpeedMetersPerSecond,
+    fallbackHeading,
+    props.navigationZoom,
+  );
+}
+
+function cancelPoseAnimation() {
+  if (poseFrame !== null) {
+    window.cancelAnimationFrame(poseFrame);
+    poseFrame = null;
+  }
+  poseAnimationFrom = null;
+  poseAnimationTo = null;
+}
+
+function startNavigationPoseUpdate(immediate = false) {
+  if (!props.navigationActive) return;
+  const target = resolveTargetPose();
+  if (!target) return;
+  if (immediate || !renderedPose) {
+    cancelPoseAnimation();
+    applyRenderedPose(target);
+    return;
+  }
+  if (poseAnimationFrom && poseAnimationTo) {
+    const sameTarget =
+      haversineDistanceMeters(poseAnimationTo, target) < 0.01 &&
+      Math.abs(
+        ((((poseAnimationTo.heading - target.heading) % 360) + 540) % 360) - 180,
+      ) < 0.01 &&
+      Math.abs(poseAnimationTo.zoom - target.zoom) < 0.001;
+    if (sameTarget) return;
+  }
+  cancelPoseAnimation();
+  const from = { ...renderedPose };
+  const distance = haversineDistanceMeters(from, target);
+  const headingDelta = Math.abs((((from.heading - target.heading) % 360) + 540) % 360 - 180);
+  if (distance < 0.01 && headingDelta < 0.01 && Math.abs(from.zoom - target.zoom) < 0.001) {
+    applyRenderedPose(target);
+    return;
+  }
+  poseAnimationFrom = from;
+  poseAnimationTo = target;
+  poseAnimationDuration = computeSmoothingDurationMs(
+    distance,
+    props.navigationSpeedMetersPerSecond,
+  );
+  poseAnimationStart = currentTimeMs();
+  const step = () => {
+    poseFrame = null;
+    if (!props.navigationActive || !poseAnimationFrom || !poseAnimationTo) return;
+    const elapsed = Math.max(0, currentTimeMs() - poseAnimationStart);
+    const progress = poseAnimationDuration > 0 ? Math.min(1, elapsed / poseAnimationDuration) : 1;
+    if (progress >= 1) {
+      const finalPose = poseAnimationTo;
+      cancelPoseAnimation();
+      applyRenderedPose(finalPose);
+      return;
+    }
+    const pose = interpolateNavigationPose(poseAnimationFrom, poseAnimationTo, easeOutCubic(progress));
+    applyRenderedPose(pose);
+    poseFrame = window.requestAnimationFrame(step);
+  };
+  poseFrame = window.requestAnimationFrame(step);
+}
+
+function syncNavigationCameraImmediate() {
+  if (!props.navigationActive) return;
+  const target = resolveTargetPose();
+  if (!target) return;
+  if (!renderedPose) renderedPose = target;
+  if (navigationFollowing) applyCameraPose(renderedPose);
+  updateUserMarker({ lat: renderedPose.lat, lon: renderedPose.lon }, renderedPose.heading);
+}
+
+function recenterNavigation() {
+  if (!props.navigationActive) return;
+  setNavigationFollowing(true);
+  cancelPoseAnimation();
+  const target = resolveTargetPose();
+  if (target) {
+    applyRenderedPose(target);
+  } else if (map) {
+    map.easeTo({ pitch: props.navigationPitch, bearing: 0, duration: 300, essential: true });
   }
 }
 
@@ -196,7 +417,7 @@ function syncRouteLayers() {
 }
 
 function fitRouteBounds() {
-  if (!map) return;
+  if (!map || props.navigationActive) return;
   const points = collectRoutePoints(props.routes);
   if (points.length === 0) return;
 
@@ -204,12 +425,26 @@ function fitRouteBounds() {
   for (const point of points) {
     bounds.extend(point);
   }
+  // Garde toujours une zone cartographique exploitable : un panneau très haut sur petit
+  // écran ne doit pas faire dégénérer le cadrage MapLibre (centre/zoom incohérents).
+  const mapContainer = map.getContainer();
+  const containerHeight = mapContainer.clientHeight || window.innerHeight;
+  const containerWidth = mapContainer.clientWidth || window.innerWidth;
+  const topPadding = 132;
+  const minVisibleHeight = 180;
+  const maxBottomPadding = Math.max(140, containerHeight - topPadding - minVisibleHeight);
+  const bottomPadding = Math.min(
+    Math.max(140, props.routePaddingBottom),
+    maxBottomPadding,
+  );
+  const maxRightPadding = Math.max(28, containerWidth - 28 * 2 - 160);
+  const rightPadding = Math.min(Math.max(28, props.routePaddingRight), maxRightPadding);
   map.fitBounds(bounds, {
     padding: {
-      top: 132,
-      bottom: Math.max(140, props.routePaddingBottom),
+      top: topPadding,
+      bottom: bottomPadding,
       left: 28,
-      right: 28,
+      right: rightPadding,
     },
     maxZoom: 15,
     duration: 700,
@@ -227,6 +462,7 @@ function cancelScheduledFit() {
 // cadrage d'une frame pour utiliser la marge basse définitive et garder la destination visible.
 function scheduleFitRouteBounds() {
   cancelScheduledFit();
+  if (props.navigationActive) return;
   fitFrame = window.requestAnimationFrame(() => {
     fitFrame = null;
     fitRouteBounds();
@@ -267,7 +503,16 @@ function resize() {
   map?.resize();
 }
 
-defineExpose({ flyTo, zoomIn, zoomOut, resetNorth, reloadStyle, resize, fitRouteBounds });
+defineExpose({
+  flyTo,
+  zoomIn,
+  zoomOut,
+  resetNorth,
+  reloadStyle,
+  resize,
+  fitRouteBounds,
+  recenterNavigation,
+});
 
 onMounted(() => {
   if (!container.value) return;
@@ -299,7 +544,10 @@ onMounted(() => {
   map.on('style.load', () => {
     styleReady = true;
     ensureRouteLayers();
+    updateUserMarker();
+    updateDestinationMarker(props.selectedPlace);
     updateRouteOriginMarker();
+    syncNavigationCameraImmediate();
   });
 
   map.on('load', () => {
@@ -309,12 +557,27 @@ onMounted(() => {
     map?.resize();
     emit('statusChange', 'ready');
     ensureRouteLayers();
-    updateUserMarker(props.userLocation);
+    updateUserMarker();
     updateDestinationMarker(props.selectedPlace);
     updateRouteOriginMarker();
-    if (props.routes.length > 0) {
+    if (props.navigationActive) {
+      syncNavigationCameraImmediate();
+    } else if (props.routes.length > 0) {
       fitRouteBounds();
     }
+  });
+
+  // Toute interaction explicite (glisser, molette, pincement, rotation, inclinaison)
+  // suspend le suivi automatique afin de laisser l'utilisateur explorer la carte.
+  map.on('movestart', handleUserCameraInteraction);
+  map.on('dragstart', handleUserCameraInteraction);
+  map.on('zoomstart', handleUserCameraInteraction);
+  map.on('rotatestart', handleUserCameraInteraction);
+  map.on('pitchstart', handleUserCameraInteraction);
+  // MapLibre émet parfois `zoomstart` sans `originalEvent` pour un cran de molette
+  // isolé (chemin différé) : l'événement `wheel` identifie toujours le geste utilisateur.
+  map.on('wheel', event => {
+    if (event.originalEvent) handleUserCameraInteraction(event);
   });
 
   map.on('sourcedata', event => {
@@ -349,18 +612,95 @@ onMounted(() => {
 
 watch(
   () => props.userLocation,
-  coords => updateUserMarker(coords),
+  () => {
+    if (props.navigationActive) {
+      startNavigationPoseUpdate(false);
+      return;
+    }
+    updateUserMarker();
+  },
+);
+watch(
+  () => props.navigationActive,
+  active => {
+    if (active) {
+      cancelScheduledFit();
+      setNavigationFollowing(true);
+      renderedPose = null;
+      cancelPoseAnimation();
+      if (props.navigationPosition || props.userLocation) {
+        startNavigationPoseUpdate(true);
+      } else {
+        updateUserMarker();
+      }
+    } else {
+      cancelPoseAnimation();
+      renderedPose = null;
+      setNavigationFollowing(true);
+      updateUserMarker();
+      map?.easeTo({ pitch: 0, bearing: 0, duration: 400 });
+    }
+  },
+);
+watch(
+  () => props.navigationPosition,
+  () => {
+    if (!props.navigationActive) {
+      updateUserMarker();
+      return;
+    }
+    startNavigationPoseUpdate(false);
+  },
+);
+watch(
+  () => props.navigationHeading,
+  () => {
+    if (props.navigationActive && renderedPose) {
+      startNavigationPoseUpdate(false);
+      return;
+    }
+    syncUserMarkerMode();
+  },
+);
+watch(
+  () => props.navigationSpeedMetersPerSecond,
+  () => {
+    if (props.navigationActive && renderedPose) {
+      startNavigationPoseUpdate(false);
+    }
+  },
+);
+watch(
+  () => props.navigationZoom,
+  () => {
+    if (props.navigationActive && renderedPose) {
+      startNavigationPoseUpdate(false);
+    }
+  },
+);
+watch(
+  () => [
+    props.navigationPadding?.top,
+    props.navigationPadding?.right,
+    props.navigationPadding?.bottom,
+    props.navigationPadding?.left,
+  ],
+  () => {
+    if (props.navigationActive && renderedPose && navigationFollowing) {
+      applyCameraPose(renderedPose);
+    }
+  },
 );
 watch(
   () => props.selectedPlace,
   place => updateDestinationMarker(place),
 );
 watch(
-  () => [props.routes, props.routePaddingBottom] as const,
+  () => [props.routes, props.routePaddingBottom, props.routePaddingRight] as const,
   ([routes]) => {
     syncRouteLayers();
     updateRouteOriginMarker();
-    if (routes.length > 0) {
+    if (routes.length > 0 && !props.navigationActive) {
       scheduleFitRouteBounds();
     } else {
       cancelScheduledFit();
@@ -383,6 +723,7 @@ watch(
 
 onBeforeUnmount(() => {
   cancelScheduledFit();
+  cancelPoseAnimation();
   resizeObserver?.disconnect();
   resizeObserver = null;
   userMarker?.remove();

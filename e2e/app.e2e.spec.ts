@@ -81,11 +81,120 @@ interface MockCoords {
   lon: number;
 }
 
-function buildMockRoutes(profile: string, from: MockCoords, to: MockCoords) {
-  const primaryMid = {
+const DESTINATION_LYON: MockCoords = { lat: 45.75781, lon: 4.83201 };
+
+function primaryMidpoint(from: MockCoords, to: MockCoords): MockCoords {
+  return {
     lat: (from.lat + to.lat) / 2 + 0.004,
     lon: (from.lon + to.lon) / 2 - 0.004,
   };
+}
+
+function toRadians(degrees: number): number {
+  return (degrees * Math.PI) / 180;
+}
+
+function haversineMeters(a: MockCoords, b: MockCoords): number {
+  const dLat = toRadians(b.lat - a.lat);
+  const dLon = toRadians(b.lon - a.lon);
+  const lat1 = toRadians(a.lat);
+  const lat2 = toRadians(b.lat);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+function interpolate(a: MockCoords, b: MockCoords, t: number): MockCoords {
+  return {
+    lat: a.lat + (b.lat - a.lat) * t,
+    lon: a.lon + (b.lon - a.lon) * t,
+  };
+}
+
+function pointBefore(end: MockCoords, start: MockCoords, meters: number): MockCoords {
+  const total = haversineMeters(start, end);
+  return interpolate(start, end, Math.max(0, 1 - meters / total));
+}
+
+function pointAlongRoute(points: MockCoords[], distanceMeters: number): MockCoords {
+  if (points.length === 0) throw new Error('itinéraire vide');
+  if (points.length === 1 || distanceMeters <= 0) return { ...points[0] };
+  let remaining = distanceMeters;
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const start = points[index];
+    const end = points[index + 1];
+    const segment = haversineMeters(start, end);
+    if (remaining <= segment) {
+      return interpolate(start, end, segment > 0 ? remaining / segment : 0);
+    }
+    remaining -= segment;
+  }
+  // Au-delà de la destination : prolonge le dernier segment (arrivée par dépassement).
+  const end = points[points.length - 1];
+  const start = points[points.length - 2];
+  const lastSegment = haversineMeters(start, end);
+  if (lastSegment <= 0) return { ...end };
+  const factor = remaining / lastSegment;
+  return {
+    lat: end.lat + (end.lat - start.lat) * factor,
+    lon: end.lon + (end.lon - start.lon) * factor,
+  };
+}
+
+const MOCK_STREET_START = 'Conduisez vers le nord sur Rue de la République';
+const MOCK_STREET_TURN = 'Tournez à droite dans Avenue Jean Jaurès';
+
+function buildMockSteps(distanceMeters: number) {
+  return [
+    {
+      index: 0,
+      instruction: MOCK_STREET_START,
+      verbalInstruction: MOCK_STREET_START,
+      distanceMeters: Math.round(distanceMeters / 2),
+      durationSeconds: 700,
+      geometryIndex: 0,
+      endGeometryIndex: 1,
+      streetNames: ['Rue de la République'],
+      maneuverType: 1,
+      roundaboutExitCount: null,
+      speedLimitKmh: 50,
+      lanes: [],
+    },
+    {
+      index: 1,
+      instruction: MOCK_STREET_TURN,
+      verbalInstruction: MOCK_STREET_TURN,
+      distanceMeters: Math.round(distanceMeters / 2),
+      durationSeconds: 700,
+      geometryIndex: 1,
+      endGeometryIndex: 2,
+      streetNames: ['Avenue Jean Jaurès'],
+      maneuverType: 10,
+      roundaboutExitCount: null,
+      speedLimitKmh: 90,
+      lanes: [
+        { directions: ['straight'], valid: true, active: false },
+        { directions: ['right'], valid: true, active: true },
+      ],
+    },
+    {
+      index: 2,
+      instruction: 'Vous êtes arrivé à destination',
+      verbalInstruction: 'Vous êtes arrivé à destination',
+      distanceMeters: 0,
+      durationSeconds: 0,
+      geometryIndex: 2,
+      endGeometryIndex: 2,
+      streetNames: [],
+      maneuverType: 4,
+      roundaboutExitCount: null,
+      speedLimitKmh: null,
+      lanes: [],
+    },
+  ];
+}
+
+function buildMockRoutes(profile: string, from: MockCoords, to: MockCoords) {
+  const primaryMid = primaryMidpoint(from, to);
   const alternateMid = {
     lat: (from.lat + to.lat) / 2 - 0.003,
     lon: (from.lon + to.lon) / 2 + 0.006,
@@ -101,6 +210,7 @@ function buildMockRoutes(profile: string, from: MockCoords, to: MockCoords) {
       distanceMeters: 17407,
       durationSeconds: 1565,
       geometry: [from, primaryMid, to],
+      steps: buildMockSteps(17407),
     },
     {
       id: 'alternate-1',
@@ -108,6 +218,7 @@ function buildMockRoutes(profile: string, from: MockCoords, to: MockCoords) {
       distanceMeters: 10566,
       durationSeconds: 1430,
       geometry: [from, alternateMid, to],
+      steps: buildMockSteps(10566),
     },
     {
       id: 'alternate-2',
@@ -115,6 +226,7 @@ function buildMockRoutes(profile: string, from: MockCoords, to: MockCoords) {
       distanceMeters: 12000,
       durationSeconds: 1500,
       geometry: [from, alternateTwoMid, to],
+      steps: buildMockSteps(12000),
     },
   ];
 }
@@ -124,6 +236,257 @@ function parseCoords(url: URL): MockCoords {
     lat: Number(url.searchParams.get('fromLat')),
     lon: Number(url.searchParams.get('fromLon')),
   };
+}
+
+interface GeoMockState {
+  activeWatchers: number;
+  watchOptions: PositionOptions[];
+  cleared: number[];
+  speech: string[];
+  speechCancelled: number;
+  wakeRequests: string[];
+  wakeReleases: number;
+  activeWakeLocks: number;
+}
+
+async function installNavigationMocks(
+  page: Page,
+  options: { initialPosition?: MockCoords } = {},
+) {
+  await page.addInitScript(
+    (initial: MockCoords | null) => {
+      const state = {
+        nextWatchId: 1,
+        watchers: new Map<number, { success: PositionCallback; error?: PositionErrorCallback }>(),
+        watchOptions: [] as PositionOptions[],
+        cleared: [] as number[],
+        speech: [] as string[],
+        speechCancelled: 0,
+        wakeRequests: [] as string[],
+        wakeReleases: 0,
+        activeWakeLocks: 0,
+      };
+      (window as unknown as { __geoMock: typeof state }).__geoMock = state;
+
+      Object.defineProperty(navigator, 'wakeLock', {
+        configurable: true,
+        value: {
+          request: (type: string) => {
+            state.wakeRequests.push(type);
+            state.activeWakeLocks += 1;
+            let released = false;
+            const releaseListeners: Array<() => void> = [];
+            return Promise.resolve({
+              get released() {
+                return released;
+              },
+              release: () => {
+                if (released) return Promise.resolve();
+                released = true;
+                state.wakeReleases += 1;
+                state.activeWakeLocks -= 1;
+                for (const listener of releaseListeners) listener();
+                return Promise.resolve();
+              },
+              addEventListener: (event: string, listener: () => void) => {
+                if (event === 'release') releaseListeners.push(listener);
+              },
+            });
+          },
+        },
+      });
+
+      Object.defineProperty(navigator, 'geolocation', {
+        configurable: true,
+        value: {
+          getCurrentPosition: (ok: PositionCallback) => {
+            if (initial) {
+              ok({
+                coords: {
+                  latitude: initial.lat,
+                  longitude: initial.lon,
+                  accuracy: 8,
+                  heading: null,
+                  speed: null,
+                },
+                timestamp: Date.now(),
+              } as GeolocationPosition);
+            }
+          },
+          watchPosition: (
+            success: PositionCallback,
+            error?: PositionErrorCallback,
+            watchOptions?: PositionOptions,
+          ) => {
+            const id = state.nextWatchId++;
+            state.watchers.set(id, { success, error });
+            state.watchOptions.push(watchOptions ?? {});
+            return id;
+          },
+          clearWatch: (id: number) => {
+            state.cleared.push(id);
+            state.watchers.delete(id);
+          },
+        },
+      });
+
+      (
+        window as unknown as {
+          __emitGeo: (sample: {
+            lat: number;
+            lon: number;
+            heading?: number | null;
+            speed?: number | null;
+            accuracy?: number | null;
+            timestamp?: number;
+          }) => void;
+        }
+      ).__emitGeo = sample => {
+        const position = {
+          coords: {
+            latitude: sample.lat,
+            longitude: sample.lon,
+            accuracy: sample.accuracy ?? 6,
+            heading: sample.heading ?? null,
+            speed: sample.speed ?? null,
+          },
+          timestamp: sample.timestamp ?? Date.now(),
+        } as GeolocationPosition;
+        for (const watcher of state.watchers.values()) watcher.success(position);
+      };
+
+      (
+        window as unknown as {
+          __emitGeoError: (code?: number, message?: string) => void;
+        }
+      ).__emitGeoError = (code = 1, message = 'User denied Geolocation') => {
+        const error = { code, message } as GeolocationPositionError;
+        for (const watcher of state.watchers.values()) watcher.error?.(error);
+      };
+
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        value: {
+          speak: (utterance: { text: string }) => {
+            state.speech.push(utterance.text);
+          },
+          cancel: () => {
+            state.speechCancelled += 1;
+          },
+          getVoices: () => [
+            { lang: 'fr-FR', name: 'Voix test', default: true, localService: true, voiceURI: 'test' },
+          ],
+        },
+      });
+      class MockSpeechSynthesisUtterance {
+        text: string;
+        lang = '';
+        rate = 1;
+        volume = 1;
+        voice: unknown = null;
+        constructor(text: string) {
+          this.text = text;
+        }
+      }
+      Object.defineProperty(window, 'SpeechSynthesisUtterance', {
+        configurable: true,
+        writable: true,
+        value: MockSpeechSynthesisUtterance,
+      });
+    },
+    options.initialPosition ?? null,
+  );
+}
+
+async function readGeoMock(page: Page): Promise<GeoMockState> {
+  return page.evaluate(() => {
+    const state = (
+      window as unknown as {
+        __geoMock: {
+          watchers: Map<number, unknown>;
+          watchOptions: PositionOptions[];
+          cleared: number[];
+          speech: string[];
+          speechCancelled: number;
+          wakeRequests: string[];
+          wakeReleases: number;
+          activeWakeLocks: number;
+        };
+      }
+    ).__geoMock;
+    return {
+      activeWatchers: state.watchers.size,
+      watchOptions: [...state.watchOptions],
+      cleared: [...state.cleared],
+      speech: [...state.speech],
+      speechCancelled: state.speechCancelled,
+      wakeRequests: [...state.wakeRequests],
+      wakeReleases: state.wakeReleases,
+      activeWakeLocks: state.activeWakeLocks,
+    };
+  });
+}
+
+async function emitGeo(
+  page: Page,
+  sample: {
+    lat: number;
+    lon: number;
+    heading?: number | null;
+    speed?: number | null;
+    timestamp?: number;
+  },
+) {
+  await page.evaluate(value => {
+    (
+      window as unknown as {
+        __emitGeo: (s: typeof value) => void;
+      }
+    ).__emitGeo(value);
+  }, sample);
+}
+
+async function emitGeoError(page: Page, code = 1, message = 'User denied Geolocation') {
+  await page.evaluate(
+    payload => {
+      (window as unknown as { __emitGeoError: (c: number, m: string) => void }).__emitGeoError(
+        payload.code,
+        payload.message,
+      );
+    },
+    { code, message },
+  );
+}
+
+async function assertNavigationLayout(page: Page) {
+  const instructionCard = page.locator('.nav-card');
+  const panel = page.locator('.nav-panel');
+  const tabBar = page.locator('ion-tab-bar');
+  await expect(instructionCard).toBeVisible();
+  await expect(panel).toBeVisible();
+  await assertInsideViewport(page, instructionCard, 'Carte d’instruction');
+  await assertInsideViewport(page, panel, 'Panneau de navigation');
+  await assertInsideViewport(page, tabBar, 'Barre d’onglets');
+
+  const cardRect = await getRect(instructionCard);
+  const panelRect = await getRect(panel);
+  const tabBarRect = await getRect(tabBar);
+  expect(rectsOverlap(cardRect, panelRect), 'instruction et panneau ne se chevauchent pas').toBe(false);
+  expect(rectsOverlap(panelRect, tabBarRect), 'panneau et tab bar ne se chevauchent pas').toBe(false);
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow, 'aucun scroll horizontal').toBeLessThanOrEqual(1);
+}
+
+async function assertNavigationOverlaysHidden(page: Page) {
+  await expect(page.locator('.top-hud')).toHaveCount(0);
+  await expect(page.locator('.map-dock')).toHaveCount(0);
+  await expect(page.locator('.place-anchor')).toHaveCount(0);
+  await expect(page.locator('.route-planner')).toHaveCount(0);
+  await expect(page.locator('.mobile-version')).toHaveCount(0);
+  await expect(page.locator('.brand-version')).toHaveCount(0);
+  await expect(page.locator('.loading-pill')).toHaveCount(0);
 }
 
 async function mockRoutingSuccess(page: Page): Promise<URL[]> {
@@ -186,7 +549,7 @@ async function assertRouteOverlays(page: Page, testInfo: TestInfo) {
   expect(rectsOverlap(versionRect, dockRect), 'version et dock ne se chevauchent pas').toBe(false);
 }
 
-test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
+test.describe('LogPoseMap 0.3.0 — Non-régression E2E & affichage', () => {
   test('ouvre la carte, affiche les 5 onglets et garde les contrôles sans chevauchement', async ({ page }, testInfo) => {
     const pageErrors: string[] = [];
     page.on('pageerror', err => pageErrors.push(err.message));
@@ -214,8 +577,8 @@ test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
     await expect(dock).toBeVisible();
     await expect(tabBar).toBeVisible();
     await expect(visibleVersion).toBeVisible();
-    await expect(visibleVersion).toContainText('v0.2.0');
-    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.2.0');
+    await expect(visibleVersion).toContainText('v0.3.0');
+    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.3.0');
     await expect(hiddenVersion).toBeHidden();
     await assertInsideViewport(page, visibleVersion, 'Version de l’application');
 
@@ -527,6 +890,7 @@ test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
     expect(firstRequest.searchParams.get('avoidHighways')).toBe('false');
     expect(firstRequest.searchParams.get('avoidTolls')).toBe('false');
     expect(firstRequest.searchParams.get('avoidFerries')).toBe('false');
+    expect(firstRequest.searchParams.get('traffic')).toBe('false');
 
     const options = planner.locator('.route-option');
     await expect(options).toHaveCount(3);
@@ -605,6 +969,11 @@ test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
     await expect(avoidButtons.nth(1)).toHaveAttribute('aria-label', 'Éviter les péages');
     await expect(avoidButtons.nth(2)).toHaveText('Bacs');
     await expect(avoidButtons.nth(2)).toHaveAttribute('aria-label', 'Éviter les bacs');
+    const trafficButton = planner.locator('.route-traffic-btn');
+    await expect(trafficButton).toHaveCount(1);
+    await expect(trafficButton).toContainText('Trafic en direct');
+    await expect(trafficButton).toHaveAttribute('aria-label', 'Prendre en compte le trafic en temps réel');
+    await expect(trafficButton).toHaveAttribute('aria-pressed', 'false');
     expect(requests, 'aucun calcul avant « Partir d’ici »').toHaveLength(0);
 
     await planner.locator('.route-origin-btn').click();
@@ -612,6 +981,7 @@ test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
     expect(requests[0].searchParams.get('avoidHighways')).toBe('false');
     expect(requests[0].searchParams.get('avoidTolls')).toBe('false');
     expect(requests[0].searchParams.get('avoidFerries')).toBe('false');
+    expect(requests[0].searchParams.get('traffic')).toBe('false');
     await expect(planner.locator('.route-option')).toHaveCount(3);
 
     await planner.locator('.route-avoid-btn[data-avoid="avoidHighways"]').click();
@@ -642,6 +1012,8 @@ test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
     expect(requests[4].searchParams.get('avoidHighways')).toBe('false');
     expect(requests[4].searchParams.get('avoidTolls')).toBe('false');
     expect(requests[4].searchParams.get('avoidFerries')).toBe('true');
+    expect(requests[4].searchParams.get('traffic')).toBe('false');
+    await expect(trafficButton).toHaveCount(0);
     await expect(avoidButtons).toHaveCount(1);
     await expect(avoidButtons.nth(0)).toHaveText('Bacs');
     await expect(avoidButtons.nth(0)).toHaveAttribute('aria-pressed', 'true');
@@ -658,6 +1030,8 @@ test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
     expect(requests[5].searchParams.get('avoidHighways')).toBe('false');
     expect(requests[5].searchParams.get('avoidTolls')).toBe('false');
     expect(requests[5].searchParams.get('avoidFerries')).toBe('true');
+    expect(requests[5].searchParams.get('traffic')).toBe('false');
+    await expect(trafficButton).toHaveCount(0);
     await expect(avoidButtons).toHaveCount(1);
     await expect(avoidButtons.nth(0)).toHaveText('Bacs');
 
@@ -667,6 +1041,9 @@ test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
     expect(requests[6].searchParams.get('avoidHighways')).toBe('true');
     expect(requests[6].searchParams.get('avoidTolls')).toBe('true');
     expect(requests[6].searchParams.get('avoidFerries')).toBe('true');
+    expect(requests[6].searchParams.get('traffic')).toBe('false');
+    await expect(trafficButton).toHaveCount(1);
+    await expect(trafficButton).toHaveAttribute('aria-pressed', 'false');
     await expect(avoidButtons).toHaveCount(3);
     await expect(avoidButtons.nth(0)).toHaveAttribute('aria-pressed', 'true');
     await expect(avoidButtons.nth(1)).toHaveAttribute('aria-pressed', 'true');
@@ -678,6 +1055,8 @@ test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
     expect(requests[7].searchParams.get('avoidHighways')).toBe('true');
     expect(requests[7].searchParams.get('avoidTolls')).toBe('true');
     expect(requests[7].searchParams.get('avoidFerries')).toBe('true');
+    expect(requests[7].searchParams.get('traffic')).toBe('false');
+    await expect(trafficButton).toHaveCount(1);
     await expect(avoidButtons).toHaveCount(3);
     await expect(avoidButtons.nth(0)).toHaveAttribute('aria-pressed', 'true');
 
@@ -732,7 +1111,18 @@ test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
     await expect(planner.locator('.route-option')).toHaveCount(3);
     await expect(page.locator('.fr-route-origin-marker')).toHaveCount(0);
     await expect(page.locator('.fr-user-marker')).toBeVisible();
-    await page.waitForTimeout(1000);
+    // Attendre que le cadrage Paris → Lyon soit terminé (échelle ≥ 20 km) avant de lire le centre courant.
+    await expect
+      .poll(
+        async () => {
+          const text = (await page.locator('.maplibregl-ctrl-scale').textContent()) ?? '';
+          const match = /([\d\s]+)\s*km/.exec(text);
+          return match ? Number(match[1].replace(/\s/g, '')) : 0;
+        },
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThanOrEqual(20);
+    await page.waitForTimeout(200);
     await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-route-gps-user.png` });
 
     await originButtons.nth(1).click();
@@ -824,6 +1214,817 @@ test.describe('LogPoseMap 0.2.0 — Non-régression E2E & affichage', () => {
     await expect(planner.locator('.route-feedback')).toHaveCount(0);
     await expect(planner.locator('.route-option')).toContainText('Itinéraire principal');
     expect(attempt).toBe(3);
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('active le trafic, démarre la navigation et recalcule hors itinéraire avec les paramètres courants', async ({ page }, testInfo) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    const trafficButton = planner.locator('.route-traffic-btn');
+    await expect(trafficButton).toBeVisible();
+    await expect(trafficButton).toContainText('Trafic en direct');
+    await expect(trafficButton).toHaveAttribute(
+      'aria-label',
+      'Prendre en compte le trafic en temps réel',
+    );
+    await expect(trafficButton).toHaveAttribute('aria-pressed', 'false');
+
+    // Origine « Ma position » : le calcul automatique part de la position GPS.
+    await expect.poll(() => requests.length).toBe(1);
+    expect(requests[0].searchParams.get('traffic')).toBe('false');
+    expect(requests[0].searchParams.get('fromLat')).toBe('45.764');
+    expect(requests[0].searchParams.get('fromLon')).toBe('4.842');
+
+    await planner.locator('.route-origin-btn').first().click();
+    await expect.poll(() => requests.length).toBe(2);
+    expect(requests[1].searchParams.get('traffic')).toBe('false');
+    await expect(planner.locator('.route-option')).toHaveCount(3);
+
+    await trafficButton.click();
+    await expect.poll(() => requests.length).toBe(3);
+    expect(requests[2].searchParams.get('traffic')).toBe('true');
+    expect(requests[2].searchParams.get('profile')).toBe('car');
+    await expect(trafficButton).toHaveAttribute('aria-pressed', 'true');
+    await expect(trafficButton).toHaveClass(/active/);
+    const startButton = planner.locator('.route-start-btn');
+    await expect(startButton).toBeVisible();
+    await startButton.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(800);
+    await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-route-traffic.png` });
+
+    await startButton.click();
+    await assertNavigationOverlaysHidden(page);
+    await assertNavigationLayout(page);
+    await expect(page.locator('.nav-waiting')).toContainText('Recherche du signal GPS…');
+    await expect(page.locator('.nav-waiting-gps')).toContainText('Recherche du signal GPS…');
+
+    const from = parseCoords(requests[2]);
+    const to = {
+      lat: Number(requests[2].searchParams.get('toLat')),
+      lon: Number(requests[2].searchParams.get('toLon')),
+    };
+    expect(to).toEqual(DESTINATION_LYON);
+
+    await emitGeo(page, { lat: from.lat, lon: from.lon, heading: 30, speed: 10 });
+    await expect(page.locator('.nav-speed')).toContainText('36 km/h');
+    await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
+    await expect(page.locator('.nav-lanes .nav-lane')).toHaveCount(2);
+    await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
+    await expect(page.locator('.fr-user-marker-arrow')).toHaveAttribute('style', /rotate\(30deg\)/);
+
+    await page.waitForTimeout(900);
+    await assertNavigationLayout(page);
+    await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-navigation.png` });
+
+    // Sortie d’itinéraire : deux relevés consécutifs à ~450 m du tracé déclenchent le recalcul.
+    // Le déplacement reste plausible (< 1 km sur la fenêtre minimale de 2 s).
+    const far = { lat: from.lat + 0.003, lon: from.lon - 0.004 };
+    await emitGeo(page, { ...far, heading: 30, speed: 10 });
+    expect(requests).toHaveLength(3);
+    await emitGeo(page, { ...far, lat: far.lat + 0.0002, heading: 30, speed: 10 });
+    await expect.poll(() => requests.length).toBe(4);
+    const reroute = requests[3];
+    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(far.lat + 0.0002, 7);
+    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(far.lon, 7);
+    expect(reroute.searchParams.get('toLat')).toBe('45.75781');
+    expect(reroute.searchParams.get('toLon')).toBe('4.83201');
+    expect(reroute.searchParams.get('profile')).toBe('car');
+    expect(reroute.searchParams.get('alternatives')).toBe('0');
+    expect(reroute.searchParams.get('avoidHighways')).toBe('false');
+    expect(reroute.searchParams.get('avoidTolls')).toBe('false');
+    expect(reroute.searchParams.get('avoidFerries')).toBe('false');
+    expect(reroute.searchParams.get('traffic')).toBe('true');
+
+    await expect(page.locator('.nav-notice-info')).toContainText('Itinéraire recalculé.');
+    await expect(page.locator('.nav-reroute-error')).toHaveCount(0);
+    const afterReroute = await readGeoMock(page);
+    expect(afterReroute.speech.at(-1)).toContain('Itinéraire recalculé.');
+    expect(afterReroute.speech.at(-1)).toContain(MOCK_STREET_START);
+
+    // Sur le nouvel itinéraire, la progression repart de zéro et affiche de nouveau les voies.
+    await emitGeo(page, { lat: far.lat + 0.0002, lon: far.lon, heading: 120, speed: 12.5 });
+    await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
+    await expect(page.locator('.nav-lanes .nav-lane')).toHaveCount(2);
+    await expect(page.locator('.nav-speed')).toContainText('45 km/h');
+    await expect(page.locator('.fr-user-marker-arrow')).toHaveAttribute('style', /rotate\(120deg\)/);
+    await page.waitForTimeout(900);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-reroute.png`,
+    });
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('suit la progression GPS, les annonces vocales, le mode muet et l’arrivée', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    expect(requests[0].searchParams.get('fromLat')).toBe('45.764');
+    expect(requests[0].searchParams.get('fromLon')).toBe('4.842');
+    expect(requests[0].searchParams.get('traffic')).toBe('false');
+    await expect(planner.locator('.route-option')).toHaveCount(3);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = startPosition;
+    const to = DESTINATION_LYON;
+    const mid = primaryMidpoint(from, to);
+    const segmentAB = haversineMeters(from, mid);
+    const segmentBC = haversineMeters(mid, to);
+
+    // Attente GPS : aucun relevé encore reçu
+    await expect(page.locator('.nav-waiting')).toContainText('Recherche du signal GPS…');
+    await expect(page.locator('.nav-waiting-gps')).toContainText('Recherche du signal GPS…');
+    expect((await readGeoMock(page)).speech).toEqual([MOCK_STREET_START]);
+
+    // Premier relevé sur la route : vitesse, prochaine manœuvre et voies
+    await emitGeo(page, { ...from, heading: 10, speed: 12.5 });
+    await expect(page.locator('.nav-speed')).toContainText('45 km/h');
+    await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
+    await expect(page.locator('.nav-maneuver-distance')).toHaveText(`${Math.round(segmentAB)} m`);
+    await expect(page.locator('.nav-lanes .nav-lane')).toHaveCount(2);
+    await expect(page.locator('.nav-lanes .nav-lane').nth(1)).toHaveClass(/active/);
+    await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
+    await expect(page.locator('.fr-user-marker-arrow')).toHaveAttribute('style', /rotate\(10deg\)/);
+    expect((await readGeoMock(page)).speech).toHaveLength(1);
+
+    await page.waitForTimeout(900);
+    await assertNavigationLayout(page);
+    await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-navigation.png` });
+
+    // Seuil 500 m : annonce vocale arrondie « Dans 400 mètres… »
+    await emitGeo(page, { ...pointBefore(mid, from, 380), heading: 10, speed: 12.5 });
+    await expect(page.locator('.nav-maneuver-distance')).toHaveText('380 m');
+    await expect.poll(async () => (await readGeoMock(page)).speech.length).toBe(2);
+    expect((await readGeoMock(page)).speech[1]).toBe(
+      'Dans 400 mètres, tournez à droite dans Avenue Jean Jaurès',
+    );
+
+    // Voix coupée : aucune nouvelle annonce au seuil 200 m
+    await page.locator('.nav-voice-btn').click();
+    await expect(page.locator('.nav-voice-btn')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('.nav-voice-btn')).toHaveAttribute('aria-label', 'Réactiver la voix');
+    expect((await readGeoMock(page)).speechCancelled).toBeGreaterThanOrEqual(1);
+
+    await emitGeo(page, { ...pointBefore(mid, from, 160), heading: 10, speed: 12.5 });
+    await expect(page.locator('.nav-maneuver-distance')).toHaveText('160 m');
+    expect((await readGeoMock(page)).speech).toHaveLength(2);
+
+    // Réactivation : le seuil « maintenant » est annoncé sans préfixe de distance
+    await page.locator('.nav-voice-btn').click();
+    await expect(page.locator('.nav-voice-btn')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.nav-voice-btn')).toHaveAttribute('aria-label', 'Couper la voix');
+    await emitGeo(page, { ...pointBefore(mid, from, 20), heading: 10, speed: 12.5 });
+    await expect(page.locator('.nav-maneuver-distance')).toHaveText('20 m');
+    await expect.poll(async () => (await readGeoMock(page)).speech.length).toBe(3);
+    expect((await readGeoMock(page)).speech[2]).toBe(MOCK_STREET_TURN);
+
+    // Après le virage : direction la destination et cap transmis au marqueur/carte
+    const afterTurn = interpolate(mid, to, 0.1);
+    await emitGeo(page, { ...afterTurn, heading: 90, speed: 20 });
+    await expect(page.locator('.nav-instruction')).toHaveText('Direction Lyon');
+    await expect(page.locator('.nav-lanes')).toHaveCount(0);
+    await expect(page.locator('.fr-user-marker-arrow')).toHaveAttribute('style', /rotate\(90deg\)/);
+    await expect(page.locator('.nav-speed')).toContainText('72 km/h');
+
+    // Arrivée : panneau d’arrivée, annonce vocale et libération du suivi GPS
+    await emitGeo(page, { ...pointBefore(to, mid, 8), heading: 90, speed: 5 });
+    await expect(page.locator('.nav-arrived')).toBeVisible();
+    await expect(page.locator('.nav-arrived')).toContainText('Vous êtes arrivé');
+    await expect(page.locator('.nav-arrived')).toContainText('Lyon');
+    await expect(page.locator('.nav-finish-btn')).toHaveText('Terminer');
+    await expect.poll(async () => (await readGeoMock(page)).speech.length).toBe(4);
+    expect((await readGeoMock(page)).speech[3]).toBe('Vous êtes arrivé à destination.');
+    const arrivedState = await readGeoMock(page);
+    expect(arrivedState.activeWatchers).toBe(0);
+    expect(arrivedState.cleared.length).toBeGreaterThanOrEqual(1);
+
+    await page.waitForTimeout(700);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-arrived.png`,
+    });
+
+    // Terminer : retour à la carte et aux overlays standards
+    await page.locator('.nav-finish-btn').click();
+    await expect(page.locator('.nav-instruction-anchor')).toHaveCount(0);
+    await expect(page.locator('.nav-panel-anchor')).toHaveCount(0);
+    await expect(page.locator('.top-hud')).toBeVisible();
+    await expect(page.locator('.map-dock')).toBeVisible();
+    await expect(page.locator('.route-planner')).toBeVisible();
+    await expect(page.locator('.fr-user-marker--navigating')).toHaveCount(0);
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('affiche le refus GPS pendant la navigation, permet de réessayer et reprend le guidage', async ({ page }, testInfo) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    await installNavigationMocks(page);
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await planner.locator('.route-origin-btn').click();
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+    await assertNavigationLayout(page);
+
+    await emitGeoError(page, 1, 'User denied Geolocation');
+    const gpsError = page.locator('.nav-gps-error');
+    await expect(gpsError).toBeVisible();
+    await expect(gpsError).toContainText(
+      'Autorisation de localisation refusée. Activez le GPS pour continuer le guidage.',
+    );
+    await expect(page.locator('.nav-retry-gps-btn')).toHaveText('Réessayer');
+    await expect(page.locator('.nav-waiting-gps')).toHaveCount(0);
+    await expect(page.locator('.nav-waiting')).toContainText('Recherche du signal GPS…');
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-gps-denied.png`,
+    });
+
+    await page.locator('.nav-retry-gps-btn').click();
+    await expect(gpsError).toHaveCount(0);
+    await expect(page.locator('.nav-waiting-gps')).toContainText('Recherche du signal GPS…');
+    let geoState = await readGeoMock(page);
+    expect(geoState.watchOptions).toHaveLength(2);
+    expect(geoState.watchOptions[0]).toMatchObject({
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 1000,
+    });
+    expect(geoState.cleared).toHaveLength(1);
+    expect(geoState.activeWatchers).toBe(1);
+
+    const from = parseCoords(requests[0]);
+    await emitGeo(page, { ...from, heading: 45, speed: 8 });
+    await expect(page.locator('.nav-gps-error')).toHaveCount(0);
+    await expect(page.locator('.nav-waiting-gps')).toHaveCount(0);
+    await expect(page.locator('.nav-speed')).toContainText('29 km/h');
+    await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
+    await expect(page.locator('.nav-lanes .nav-lane')).toHaveCount(2);
+    await expect(page.locator('.fr-user-marker-arrow')).toHaveAttribute('style', /rotate\(45deg\)/);
+
+    await page.locator('.nav-stop-btn').click();
+    await expect(page.locator('.nav-instruction-anchor')).toHaveCount(0);
+    await expect(page.locator('.top-hud')).toBeVisible();
+    geoState = await readGeoMock(page);
+    expect(geoState.activeWatchers).toBe(0);
+    expect(geoState.cleared).toHaveLength(2);
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('maintient l’écran allumé pendant la navigation et le libère à l’arrivée ou à l’arrêt', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    await installNavigationMocks(page);
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await planner.locator('.route-origin-btn').click();
+    await expect.poll(() => requests.length).toBe(1);
+    let wakeState = await readGeoMock(page);
+    expect(wakeState.wakeRequests).toEqual([]);
+    expect(wakeState.activeWakeLocks).toBe(0);
+
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+    await expect.poll(async () => (await readGeoMock(page)).activeWakeLocks).toBe(1);
+    wakeState = await readGeoMock(page);
+    expect(wakeState.wakeRequests).toEqual(['screen']);
+
+    // Un recalcul conserve le verrou sans nouvelle demande. Sortie d’itinéraire
+    // plausible (≈ 150 m du tracé) pour ne pas être rejetée comme saut GPS.
+    const from = parseCoords(requests[0]);
+    const mid = primaryMidpoint(from, DESTINATION_LYON);
+    const far = { lat: mid.lat + 0.0015, lon: mid.lon + 0.0015 };
+    await emitGeo(page, { ...far, heading: 30, speed: 10 });
+    await emitGeo(page, { ...far, lat: far.lat + 0.0002, heading: 30, speed: 10 });
+    await expect.poll(() => requests.length).toBe(2);
+    await expect(page.locator('.nav-notice-info')).toContainText('Itinéraire recalculé.');
+    wakeState = await readGeoMock(page);
+    expect(wakeState.activeWakeLocks).toBe(1);
+    expect(wakeState.wakeRequests).toEqual(['screen']);
+
+    // Arrivée : l'écran peut s'éteindre.
+    await emitGeo(page, { ...DESTINATION_LYON, heading: 90, speed: 0 });
+    await expect(page.locator('.nav-arrived')).toBeVisible();
+    await expect.poll(async () => (await readGeoMock(page)).activeWakeLocks).toBe(0);
+    wakeState = await readGeoMock(page);
+    expect(wakeState.wakeReleases).toBe(1);
+
+    // Terminer puis redémarrer : nouveau verrou, libéré à l'arrêt manuel.
+    await page.locator('.nav-finish-btn').click();
+    await expect(planner).toBeVisible();
+    await planner.locator('.route-start-btn').click();
+    await expect.poll(async () => (await readGeoMock(page)).activeWakeLocks).toBe(1);
+    await page.locator('.nav-stop-btn').click();
+    await expect(page.locator('.nav-instruction-anchor')).toHaveCount(0);
+    await expect.poll(async () => (await readGeoMock(page)).activeWakeLocks).toBe(0);
+    wakeState = await readGeoMock(page);
+    expect(wakeState.wakeRequests).toEqual(['screen', 'screen']);
+    expect(wakeState.wakeReleases).toBe(2);
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('affiche le bouton Recentrer après un déplacement manuel pendant la navigation et reprend le suivi', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+    let mapTileResponses = 0;
+    page.on('response', response => {
+      if (response.url().includes('tiles.openfreemap.org') && response.ok()) mapTileResponses += 1;
+    });
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const mid = primaryMidpoint(from, DESTINATION_LYON);
+    await emitGeo(page, { lat: from.lat, lon: from.lon, heading: 30, speed: 10 });
+    const marker = page.locator('.fr-user-marker--navigating');
+    await expect(marker).toBeVisible();
+    await expect(page.locator('.nav-recenter-btn')).toHaveCount(0);
+
+    const navigationCenter = async () => {
+      const stageRect = await getRect(page.locator('.map-stage'));
+      const cardRect = await getRect(page.locator('.nav-card'));
+      const panelRect = await getRect(page.locator('.nav-panel'));
+      return {
+        x: stageRect.x + stageRect.width / 2,
+        y: cardRect.bottom + (panelRect.y - cardRect.bottom) / 2,
+      };
+    };
+    const markerOffset = async () => {
+      const center = await navigationCenter();
+      const rect = await getRect(marker);
+      return Math.hypot(rect.x + rect.width / 2 - center.x, rect.y + rect.height / 2 - center.y);
+    };
+    await expect.poll(markerOffset, { timeout: 10_000 }).toBeLessThan(40);
+
+    const stage = await getRect(page.locator('.map-stage'));
+    const card = await getRect(page.locator('.nav-card'));
+    const panel = await getRect(page.locator('.nav-panel'));
+    const dragY = card.bottom + (panel.y - card.bottom) / 2;
+    const dragX = stage.x + stage.width * 0.3;
+
+    // Glisser la carte hors du marqueur suspend le suivi automatique et affiche le bouton.
+    await page.mouse.move(dragX, dragY);
+    await page.mouse.down();
+    await page.mouse.move(dragX + 110, dragY, { steps: 12 });
+    await page.mouse.up();
+
+    const recenter = page.locator('.nav-recenter-btn');
+    await expect(recenter).toBeVisible();
+    await expect(recenter).toContainText('Recentrer');
+    await expect(recenter).toHaveAttribute('aria-label', 'Recentrer la carte sur ma position');
+    expect(await markerOffset()).toBeGreaterThan(60);
+
+    // Le suivi est suspendu : un nouveau relevé GPS ne recentre pas la carte.
+    await emitGeo(page, { lat: from.lat, lon: from.lon, heading: 30, speed: 10 });
+    await page.waitForTimeout(900);
+    expect(await markerOffset()).toBeGreaterThan(60);
+    await expect(recenter).toBeVisible();
+
+    await assertInsideViewport(page, recenter, 'Bouton Recentrer');
+    const recenterRect = await getRect(recenter);
+    for (const [locator, label] of [
+      [page.locator('.nav-card'), 'Carte d’instruction'],
+      [page.locator('.nav-panel'), 'Panneau de navigation'],
+      [page.locator('ion-tab-bar'), 'Barre d’onglets'],
+    ] as const) {
+      expect(
+        rectsOverlap(recenterRect, await getRect(locator)),
+        `Recentrer sans chevauchement avec ${label}`,
+      ).toBe(false);
+    }
+    // S'assure que la carte est peinte (tuiles chargées) pour une capture lisible.
+    await expect.poll(() => mapTileResponses, { timeout: 15_000 }).toBeGreaterThan(0);
+    await page.waitForTimeout(400);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-recenter.png`,
+    });
+
+    // Un clic sur Recentrer réactive le suivi et ramène le marqueur au centre de navigation.
+    await recenter.click();
+    await expect(recenter).toHaveCount(0);
+    await expect.poll(markerOffset, { timeout: 10_000 }).toBeLessThan(40);
+
+    // Le suivi reprend : une nouvelle position est bien suivie.
+    const next = interpolate(from, mid, 0.4);
+    await emitGeo(page, { lat: next.lat, lon: next.lon, heading: 30, speed: 10 });
+    await expect.poll(markerOffset, { timeout: 10_000 }).toBeLessThan(40);
+    await expect(page.locator('.nav-recenter-btn')).toHaveCount(0);
+
+    // Un zoom manuel suspend également le suivi et propose à nouveau le recentrage.
+    await page.mouse.move(stage.x + stage.width * 0.5, dragY);
+    await page.mouse.wheel(0, -400);
+    await expect(page.locator('.nav-recenter-btn')).toBeVisible();
+    await page.locator('.nav-recenter-btn').click();
+    await expect(page.locator('.nav-recenter-btn')).toHaveCount(0);
+    await expect.poll(markerOffset, { timeout: 10_000 }).toBeLessThan(40);
+
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('gère l’échec du recalcul puis la coupure réseau hors itinéraire sans perdre le guidage', async ({ page }, testInfo) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    await installNavigationMocks(page);
+    await mockGeocodingResults(page);
+    const requests: URL[] = [];
+    await page.route('**/api/routing/route**', route => {
+      const url = new URL(route.request().url());
+      requests.push(url);
+      if (requests.length === 1) {
+        const from = parseCoords(url);
+        const to = {
+          lat: Number(url.searchParams.get('toLat')),
+          lon: Number(url.searchParams.get('toLon')),
+        };
+        const profile = url.searchParams.get('profile') ?? 'car';
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ routes: buildMockRoutes(profile, from, to) }),
+        });
+      }
+      return route.fulfill({
+        status: 504,
+        contentType: 'application/json',
+        body: JSON.stringify({ statusCode: 504, message: 'Timeout' }),
+      });
+    });
+    await page.goto('/tabs/carte');
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await planner.locator('.route-origin-btn').click();
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const to = DESTINATION_LYON;
+    const mid = primaryMidpoint(from, to);
+    const far = { lat: mid.lat + 0.06, lon: mid.lon + 0.06 };
+
+    await emitGeo(page, { ...far, heading: 0, speed: 10 });
+    await emitGeo(page, { ...far, lat: far.lat + 0.0002, heading: 0, speed: 10 });
+    await expect.poll(() => requests.length).toBe(2);
+    const rerouteError = page.locator('.nav-reroute-error');
+    await expect(rerouteError).toBeVisible();
+    await expect(rerouteError).toContainText(
+      'Le calcul d’itinéraires met trop de temps à répondre.',
+    );
+    await expect(page.locator('.nav-offline-notice')).toHaveCount(0);
+    await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-reroute-error.png`,
+    });
+
+    // Arrêt puis redémarrage depuis le panneau resté ouvert
+    await page.locator('.nav-stop-btn').click();
+    await expect(page.locator('.route-planner')).toBeVisible();
+    await expect(page.locator('.route-start-btn')).toBeVisible();
+
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+      window.dispatchEvent(new Event('offline'));
+    });
+    await page.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+    await expect(page.locator('.nav-offline-notice')).toContainText(
+      'Connexion réseau interrompue. Le guidage continue, le recalcul automatique est indisponible.',
+    );
+
+    // Hors ligne : le recalcul est court-circuité avec un message dédié, sans nouvelle requête
+    await emitGeo(page, { ...far, heading: 0, speed: 10 });
+    await emitGeo(page, { ...far, lat: far.lat + 0.0002, heading: 0, speed: 10 });
+    const offlineError = page.locator('.nav-reroute-error');
+    await expect(offlineError).toBeVisible();
+    await expect(offlineError).toContainText(
+      'Connexion indisponible : impossible de recalculer pour le moment.',
+    );
+    await expect(page.locator('.nav-offline-notice')).toHaveCount(0);
+    expect(requests).toHaveLength(2);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-offline.png`,
+    });
+
+    // Retour du réseau : le guidage reste actif
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect(page.locator('.nav-instruction-anchor')).toBeVisible();
+    await expect(page.locator('.nav-panel-anchor')).toBeVisible();
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('restaure la navigation après un rafraîchissement de page et l’efface à l’arrêt', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    await installNavigationMocks(page);
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await planner.locator('.route-origin-btn').click();
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    await emitGeo(page, { lat: from.lat, lon: from.lon, heading: 30, speed: 12.5 });
+    await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
+    await expect(page.locator('.nav-speed')).toContainText('45 km/h');
+
+    // Préférence de voix coupée : doit survivre au rafraîchissement.
+    await page.locator('.nav-voice-btn').click();
+    await expect(page.locator('.nav-voice-btn')).toHaveAttribute('aria-pressed', 'false');
+
+    // Laisse la persistance limitée en débit (1 s) enregistrer l'état courant.
+    await page.waitForTimeout(1200);
+    expect(
+      await page.evaluate(() => window.localStorage.getItem('logposemap.navigation.v1')),
+    ).toContain('"navigating"');
+
+    await page.reload();
+
+    // La navigation et le contexte sont restaurés directement, sans repasser par la recherche.
+    await expect(page.locator('.nav-panel-anchor')).toBeVisible();
+    await assertNavigationOverlaysHidden(page);
+    await assertNavigationLayout(page);
+    await expect(page.locator('.nav-panel')).toContainText('Lyon');
+    await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
+    await expect(page.locator('.nav-speed')).toContainText('45 km/h');
+    await expect(page.locator('.nav-voice-btn')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
+    expect(
+      await page.evaluate(() => window.localStorage.getItem('logposemap.navigation.v1')),
+    ).not.toBeNull();
+    const restoredGeo = await readGeoMock(page);
+    expect(restoredGeo.activeWatchers).toBe(1);
+    expect(restoredGeo.activeWakeLocks).toBe(1);
+
+    await page.waitForTimeout(600);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-reload.png`,
+    });
+
+    // Arrêt explicite : la navigation persistée est effacée et ne revient plus au rechargement.
+    await page.locator('.nav-stop-btn').click();
+    await expect(page.locator('.top-hud')).toBeVisible();
+    expect(
+      await page.evaluate(() => window.localStorage.getItem('logposemap.navigation.v1')),
+    ).toBeNull();
+    await page.reload();
+    await expect(page.locator('.top-hud')).toBeVisible();
+    await expect(page.locator('.nav-panel-anchor')).toHaveCount(0);
+    await expect(page.locator('.nav-instruction-anchor')).toHaveCount(0);
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('affiche la limitation de vitesse, alerte en cas de survitesse et signale un GPS obsolète', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    await installNavigationMocks(page);
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await planner.locator('.route-origin-btn').click();
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const base = Date.now();
+    await emitGeo(page, { lat: from.lat, lon: from.lon, heading: 100, speed: 10, timestamp: base });
+    await expect(page.locator('.nav-speed')).toContainText('36 km/h');
+
+    const limitBadge = page.locator('.nav-speed-limit');
+    await expect(limitBadge).toBeVisible();
+    await expect(limitBadge.locator('.nav-speed-limit-sign')).toHaveText('50');
+    await expect(limitBadge).toContainText('Limite 50 km/h');
+    await expect(limitBadge).toHaveAttribute('aria-label', 'Limite de vitesse : 50 km/h');
+    await expect(limitBadge).not.toHaveClass(/nav-speed-limit--exceeded/);
+    await expect(page.locator('.nav-overspeed')).toHaveCount(0);
+
+    // 72 km/h pour une limitation à 50 km/h : badge en alerte et avertissement explicite.
+    await emitGeo(page, {
+      lat: from.lat,
+      lon: from.lon,
+      heading: 100,
+      speed: 20,
+      timestamp: base + 1000,
+    });
+    await expect(page.locator('.nav-speed')).toContainText('72 km/h');
+    await expect(limitBadge).toHaveClass(/nav-speed-limit--exceeded/);
+    const overspeed = page.locator('.nav-overspeed');
+    await expect(overspeed).toBeVisible();
+    await expect(overspeed).toHaveAttribute('role', 'alert');
+    await expect(overspeed).toContainText(
+      'Vitesse excessive : 72 km/h pour une limite de 50 km/h. Ralentissez.',
+    );
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-overspeed.png`,
+    });
+
+    // 54 km/h : dans la tolérance de 5 km/h, l'alerte disparaît.
+    await emitGeo(page, {
+      lat: from.lat,
+      lon: from.lon,
+      heading: 100,
+      speed: 15,
+      timestamp: base + 2000,
+    });
+    await expect(page.locator('.nav-speed')).toContainText('54 km/h');
+    await expect(page.locator('.nav-overspeed')).toHaveCount(0);
+    await expect(limitBadge).not.toHaveClass(/nav-speed-limit--exceeded/);
+
+    // Plus aucun relevé pendant plus de 12 s : signal GPS obsolète affiché.
+    await page.waitForTimeout(12_500);
+    const stale = page.locator('.nav-gps-stale');
+    await expect(stale).toBeVisible();
+    await expect(stale).toHaveAttribute('role', 'status');
+    await expect(stale).toContainText(
+      'Signal GPS obsolète. Vérifiez la réception GPS pour actualiser votre position.',
+    );
+    await expect(page.locator('.nav-notice-info')).toHaveCount(0);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-gps-stale.png`,
+    });
+
+    // Un relevé frais efface l'alerte et met à jour la vitesse.
+    await emitGeo(page, {
+      lat: from.lat,
+      lon: from.lon,
+      heading: 100,
+      speed: 10,
+      timestamp: Date.now(),
+    });
+    await expect(page.locator('.nav-gps-stale')).toHaveCount(0);
+    await expect(page.locator('.nav-speed')).toContainText('36 km/h');
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('simule une navigation fluide à 1000 km/h et détecte l’arrivée par dépassement', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    await installNavigationMocks(page);
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await planner.locator('.route-origin-btn').click();
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const mid = primaryMidpoint(from, DESTINATION_LYON);
+    const routePoints = [from, mid, DESTINATION_LYON];
+    const routeLength = haversineMeters(from, mid) + haversineMeters(mid, DESTINATION_LYON);
+    const speedKmh = 1000;
+    const speedMetersPerSecond = speedKmh / 3.6;
+    const stepDistance = speedMetersPerSecond; // 1 s à 1000 km/h ≈ 278 m
+    const base = Date.now();
+
+    await emitGeo(page, {
+      ...pointAlongRoute(routePoints, 0),
+      heading: 0,
+      speed: speedMetersPerSecond,
+      timestamp: base,
+    });
+    await expect(page.locator('.nav-speed')).toContainText('1000 km/h');
+    await expect(page.locator('.nav-speed-limit-sign')).toHaveText('50');
+    await expect(page.locator('.nav-overspeed')).toBeVisible();
+    await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
+
+    // Échantillonne l'orientation rendue du marqueur à chaque frame (60 i/s).
+    await page.evaluate(() => {
+      const w = window as unknown as { __navArrowFrames: Array<{ t: number; angle: number }> };
+      w.__navArrowFrames = [];
+      const start = performance.now();
+      const record = () => {
+        const arrow = document.querySelector<HTMLElement>(
+          '.fr-user-marker--navigating .fr-user-marker-arrow',
+        );
+        if (arrow) {
+          const match = /rotate\(([-\d.]+)deg\)/.exec(arrow.style.transform);
+          w.__navArrowFrames.push({
+            t: performance.now(),
+            angle: match ? Number(match[1]) : Number.NaN,
+          });
+        }
+        if (performance.now() - start < 950) requestAnimationFrame(record);
+      };
+      requestAnimationFrame(record);
+    });
+
+    // Deuxième relevé une seconde plus tard, avec un virage à 90° : la pose est lissée.
+    await emitGeo(page, {
+      ...pointAlongRoute(routePoints, stepDistance),
+      heading: 90,
+      speed: speedMetersPerSecond,
+      timestamp: base + 1000,
+    });
+    await page.waitForTimeout(1050);
+
+    const frames = await page.evaluate(
+      () => (window as unknown as { __navArrowFrames: Array<{ t: number; angle: number }> }).__navArrowFrames,
+    );
+    expect(frames.length).toBeGreaterThan(10);
+    let maxHeadingStep = 0;
+    let hasIntermediateHeading = false;
+    for (let index = 1; index < frames.length; index += 1) {
+      const delta = ((frames[index].angle - frames[index - 1].angle + 540) % 360) - 180;
+      maxHeadingStep = Math.max(maxHeadingStep, Math.abs(delta));
+      if (frames[index].angle > 15 && frames[index].angle < 75) hasIntermediateHeading = true;
+    }
+    // Aucun saut 0° → 90° en une frame : rotation progressive sur plusieurs frames
+    // (tolérance de 45° pour absorber une frame plus longue sous charge Playwright).
+    expect(maxHeadingStep).toBeLessThan(45);
+    expect(hasIntermediateHeading).toBe(true);
+    expect(frames[frames.length - 1].angle).toBeGreaterThan(89);
+    expect(frames[frames.length - 1].angle).toBeLessThanOrEqual(90.001);
+
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-highspeed.png`,
+    });
+
+    // Poursuit à 1000 km/h jusqu'au dépassement de la destination (moins de 1 km après).
+    const overshootIndex = Math.ceil(routeLength / stepDistance);
+    expect(overshootIndex).toBeGreaterThanOrEqual(3);
+    for (let index = 2; index <= overshootIndex; index += 1) {
+      await emitGeo(page, {
+        ...pointAlongRoute(routePoints, stepDistance * index),
+        heading: 120,
+        speed: speedMetersPerSecond,
+        timestamp: base + index * 1000,
+      });
+    }
+
+    await expect(page.locator('.nav-arrived')).toBeVisible();
+    await expect(page.locator('.nav-arrived')).toContainText('Vous êtes arrivé');
+    await expect(page.locator('.nav-arrived')).toContainText('Lyon');
+    await expect(page.locator('.nav-speed-limit')).toHaveCount(0);
+    const arrivedGeo = await readGeoMock(page);
+    expect(arrivedGeo.activeWatchers).toBe(0);
     expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
   });
 });
