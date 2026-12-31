@@ -1,0 +1,576 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { IonContent, IonPage, onIonViewDidEnter } from '@ionic/vue';
+import {
+  AlertTriangle,
+  Compass,
+  LocateFixed,
+  Minus,
+  Navigation2,
+  Plus,
+  RotateCcw,
+  WifiOff,
+  X,
+} from 'lucide-vue-next';
+import MapCanvas from '@/components/map/MapCanvas.vue';
+import AddressSearchBar from '@/components/search/AddressSearchBar.vue';
+import PlaceSummarySheet from '@/components/search/PlaceSummarySheet.vue';
+import { useAddressSearch } from '@/composables/useAddressSearch';
+import { useMapState } from '@/composables/useMapState';
+import { getMapConfig } from '@/config/mapConfig';
+import { fr } from '@/i18n/fr';
+import { createGeocodingClient } from '@/services/geocoding';
+import { createGeolocationAdapter } from '@/services/geolocation';
+import type { GeocodingPlace, MapStatus, MapViewportState } from '@/types/geo';
+
+const config = getMapConfig();
+const mapState = useMapState();
+const geoAdapter = createGeolocationAdapter();
+const geocodingClient = createGeocodingClient(config.apiBaseUrl);
+
+const search = useAddressSearch({
+  client: geocodingClient,
+  debounceMs: 300,
+  minChars: 3,
+  limit: 8,
+  getBiasLocation: () => mapState.userLocation.value ?? mapState.viewport.value.center,
+});
+
+const mapRef = ref<InstanceType<typeof MapCanvas> | null>(null);
+const placeAnchorEl = ref<HTMLElement | null>(null);
+const placeSheetHeight = ref(0);
+let sheetObserver: ResizeObserver | null = null;
+const bearing = ref(mapState.viewport.value.bearing);
+
+watch(
+  placeAnchorEl,
+  el => {
+    sheetObserver?.disconnect();
+    if (!el) {
+      placeSheetHeight.value = 0;
+      return;
+    }
+    placeSheetHeight.value = el.getBoundingClientRect().height;
+    if (typeof ResizeObserver !== 'undefined') {
+      sheetObserver = new ResizeObserver(entries => {
+        const entry = entries[0];
+        if (entry) placeSheetHeight.value = entry.target.getBoundingClientRect().height;
+      });
+      sheetObserver.observe(el);
+    }
+  },
+  { flush: 'post' },
+);
+
+const showGpsBanner = computed(
+  () =>
+    (mapState.gpsStatus.value === 'denied' || mapState.gpsStatus.value === 'unavailable') &&
+    Boolean(mapState.gpsMessage.value),
+);
+
+const gpsBadgeTone = computed(() => {
+  if (mapState.gpsStatus.value === 'granted') return 'success';
+  if (mapState.gpsStatus.value === 'locating') return 'warn';
+  if (mapState.gpsStatus.value === 'denied' || mapState.gpsStatus.value === 'unavailable') {
+    return 'danger';
+  }
+  return 'neutral';
+});
+
+const gpsBadgeLabel = computed(() => {
+  switch (mapState.gpsStatus.value) {
+    case 'granted':
+      return fr.status.gpsActive;
+    case 'locating':
+      return fr.status.gpsLocating;
+    case 'denied':
+      return fr.status.gpsDenied;
+    case 'unavailable':
+      return fr.status.gpsUnavailable;
+    default:
+      return fr.status.gpsIdle;
+  }
+});
+
+const showLoadingPill = computed(
+  () => mapState.mapStatus.value === 'loading' && !search.isOpen.value,
+);
+
+function handleMapStatus(status: MapStatus) {
+  mapState.setMapStatus(status);
+}
+
+function handleViewportChange(next: MapViewportState) {
+  mapState.setViewport(next);
+  bearing.value = next.bearing;
+}
+
+function handleBearingChange(nextBearing: number) {
+  bearing.value = nextBearing;
+}
+
+async function handleLocate() {
+  mapState.setGpsState('locating');
+  const outcome = await geoAdapter.getCurrentPosition();
+
+  if (outcome.status === 'granted') {
+    mapState.setUserLocation(outcome.location);
+    mapState.setGpsState('granted');
+    mapRef.value?.flyTo(outcome.location, 15);
+  } else if (outcome.status === 'denied') {
+    mapState.setGpsState('denied', fr.map.gpsDenied);
+  } else {
+    mapState.setGpsState('unavailable', fr.map.gpsUnavailable);
+  }
+}
+
+function handleSelectPlace(place: GeocodingPlace) {
+  search.selectPlace(place);
+  mapState.setSelectedPlace(place);
+  mapRef.value?.flyTo({ lat: place.lat, lon: place.lon }, 15);
+}
+
+function handleClearSearch() {
+  search.clear();
+  mapState.setSelectedPlace(null);
+}
+
+function handleClosePlaceSheet() {
+  mapState.setSelectedPlace(null);
+}
+
+function handleOnlineChange() {
+  const online = navigator.onLine;
+  mapState.setNetworkOnline(online);
+  if (online && mapState.mapStatus.value === 'error') {
+    mapRef.value?.reloadStyle();
+  }
+}
+
+onIonViewDidEnter(() => {
+  mapRef.value?.resize();
+});
+
+onMounted(() => {
+  window.addEventListener('online', handleOnlineChange);
+  window.addEventListener('offline', handleOnlineChange);
+});
+
+onBeforeUnmount(() => {
+  sheetObserver?.disconnect();
+  sheetObserver = null;
+  search.dispose();
+  window.removeEventListener('online', handleOnlineChange);
+  window.removeEventListener('offline', handleOnlineChange);
+});
+</script>
+
+<template>
+  <IonPage>
+    <IonContent :scroll-y="false">
+      <div
+        class="map-stage"
+        :style="{ '--place-sheet-h': `${placeSheetHeight}px` }"
+      >
+        <MapCanvas
+          ref="mapRef"
+          class="map-layer"
+          :style-url="config.mapStyleUrl"
+          :initial-viewport="mapState.viewport.value"
+          :user-location="mapState.userLocation.value"
+          :selected-place="mapState.selectedPlace.value"
+          @status-change="handleMapStatus"
+          @viewport-change="handleViewportChange"
+          @bearing-change="handleBearingChange"
+        />
+
+        <!-- Bandeau supérieur flottant : identité compacte + recherche + états séparés -->
+        <header class="map-overlay top-hud">
+          <div class="top-row">
+            <div class="hud-card brand-pill">
+              <span class="brand-mark" aria-hidden="true">
+                <Navigation2 :size="15" />
+              </span>
+              <span class="brand-name">{{ fr.appName }}</span>
+            </div>
+
+            <AddressSearchBar
+              class="top-search"
+              :query="search.query.value"
+              :status="search.status.value"
+              :results="search.results.value"
+              :error-message="search.errorMessage.value"
+              :is-open="search.isOpen.value"
+              @update:query="search.setQuery"
+              @select="handleSelectPlace"
+              @clear="handleClearSearch"
+              @retry="search.retry"
+              @close="search.closeDropdown"
+            />
+
+            <div class="hud-card status-pills" aria-label="États de la carte et du GPS">
+              <span v-if="!mapState.networkOnline.value || mapState.mapStatus.value === 'error'" class="badge danger">
+                <WifiOff :size="12" aria-hidden="true" />
+                <span>{{ fr.status.mapOffline }}</span>
+              </span>
+              <span class="badge" :class="gpsBadgeTone">
+                <LocateFixed :size="12" aria-hidden="true" />
+                <span>{{ gpsBadgeLabel }}</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="banner-stack">
+            <Transition name="hud">
+              <div
+                v-if="!mapState.networkOnline.value"
+                class="hud-card fr-alert banner-item"
+                role="status"
+                aria-live="polite"
+              >
+                <WifiOff :size="16" aria-hidden="true" />
+                <span>{{ fr.map.offlineNotice }}</span>
+              </div>
+            </Transition>
+
+            <Transition name="hud">
+              <div
+                v-if="mapState.mapStatus.value === 'error'"
+                class="hud-card fr-alert banner-item"
+                role="alert"
+              >
+                <AlertTriangle :size="16" aria-hidden="true" />
+                <span class="banner-text">{{ fr.map.tilesError }}</span>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  @click="mapRef?.reloadStyle()"
+                >
+                  <RotateCcw :size="13" />
+                  <span>{{ fr.map.retryTiles }}</span>
+                </button>
+              </div>
+            </Transition>
+
+            <Transition name="hud">
+              <div
+                v-if="showGpsBanner"
+                class="hud-card fr-notice-warn banner-item"
+                role="status"
+                aria-live="polite"
+              >
+                <LocateFixed :size="16" aria-hidden="true" />
+                <span class="banner-text">{{ mapState.gpsMessage.value }}</span>
+                <button
+                  type="button"
+                  class="icon-button sm"
+                  :aria-label="fr.map.dismiss"
+                  @click="mapState.setGpsState('idle')"
+                >
+                  <X :size="14" />
+                </button>
+              </div>
+            </Transition>
+          </div>
+        </header>
+
+        <!-- Dock d'actions rapides vertical (style GeoPinpoint .action-shortcuts) -->
+        <nav class="map-overlay map-dock" aria-label="Contrôles de la carte">
+          <button
+            type="button"
+            class="dock-btn"
+            :class="{ active: mapState.gpsStatus.value === 'granted' }"
+            :disabled="mapState.gpsStatus.value === 'locating'"
+            :title="fr.map.locate"
+            :aria-label="mapState.gpsStatus.value === 'locating' ? fr.map.locating : fr.map.locate"
+            @click="handleLocate"
+          >
+            <span v-if="mapState.gpsStatus.value === 'locating'" class="spinner" />
+            <LocateFixed v-else :size="19" />
+          </button>
+
+          <button
+            type="button"
+            class="dock-btn"
+            :title="fr.map.resetNorth"
+            :aria-label="fr.map.resetNorth"
+            @click="mapRef?.resetNorth()"
+          >
+            <Compass
+              :size="19"
+              :style="{ transform: `rotate(${-bearing}deg)`, transition: 'transform 0.15s ease' }"
+            />
+          </button>
+
+          <div class="dock-sep" aria-hidden="true" />
+
+          <button
+            type="button"
+            class="dock-btn"
+            :title="fr.map.zoomIn"
+            :aria-label="fr.map.zoomIn"
+            @click="mapRef?.zoomIn()"
+          >
+            <Plus :size="19" />
+          </button>
+
+          <button
+            type="button"
+            class="dock-btn"
+            :title="fr.map.zoomOut"
+            :aria-label="fr.map.zoomOut"
+            @click="mapRef?.zoomOut()"
+          >
+            <Minus :size="19" />
+          </button>
+        </nav>
+
+        <!-- Indicateur discret de chargement initial (masqué dès qu'une liste de suggestions est ouverte) -->
+        <div
+          v-if="showLoadingPill"
+          class="map-overlay loading-pill"
+          role="status"
+        >
+          <div class="hud-card loading-pill-inner">
+            <span class="spinner" />
+            <span>{{ fr.map.loading }}</span>
+          </div>
+        </div>
+
+        <!-- Fiche synthétique du lieu sélectionné (bottom-sheet mobile / carte flottante desktop) -->
+        <Transition name="hud">
+          <div
+            v-if="mapState.selectedPlace.value"
+            ref="placeAnchorEl"
+            class="map-overlay place-anchor"
+          >
+            <PlaceSummarySheet
+              :place="mapState.selectedPlace.value"
+              @close="handleClosePlaceSheet"
+            />
+          </div>
+        </Transition>
+      </div>
+    </IonContent>
+  </IonPage>
+</template>
+
+<style scoped>
+.map-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--map-bg);
+}
+
+.map-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+}
+
+.map-overlay {
+  position: absolute;
+  z-index: 20;
+  pointer-events: none;
+}
+
+.map-overlay > * {
+  pointer-events: auto;
+}
+
+.top-hud {
+  top: max(12px, env(safe-area-inset-top));
+  left: 12px;
+  right: 12px;
+  display: grid;
+  gap: 8px;
+  z-index: 40;
+}
+
+.top-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.brand-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px 7px 8px;
+  border-radius: 14px;
+  min-height: 46px;
+  flex-shrink: 0;
+}
+
+.brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: var(--primary);
+  color: #fff;
+}
+
+.brand-name {
+  font-size: 14.5px;
+  font-weight: 800;
+  letter-spacing: -0.3px;
+  color: var(--ink);
+}
+
+.top-search {
+  flex: 1;
+  max-width: 520px;
+}
+
+.status-pills {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 14px;
+  min-height: 46px;
+  flex-shrink: 0;
+}
+
+.banner-stack {
+  display: grid;
+  gap: 6px;
+  max-width: 560px;
+  width: 100%;
+  pointer-events: none;
+}
+
+.banner-item {
+  padding: 10px 12px;
+  border-radius: 12px;
+  pointer-events: auto;
+}
+
+.banner-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.map-dock {
+  left: 12px;
+  bottom: 24px;
+  display: grid;
+  gap: 4px;
+  padding: 5px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-md);
+  pointer-events: auto;
+}
+
+.dock-btn {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--primary-strong);
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.dock-btn:hover:not(:disabled) {
+  background: var(--primary-soft);
+}
+
+.dock-btn.active {
+  background: var(--primary);
+  color: #fff;
+}
+
+.dock-sep {
+  height: 1px;
+  margin: 2px 6px;
+  background: var(--border);
+}
+
+.loading-pill {
+  left: 50%;
+  top: 72px;
+  transform: translateX(-50%);
+  z-index: 25;
+}
+
+.loading-pill-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.place-anchor {
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  width: min(440px, calc(100% - 140px));
+  z-index: 30;
+}
+
+@media (max-width: 960px) {
+  .status-pills {
+    display: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .top-hud {
+    top: max(10px, env(safe-area-inset-top));
+    left: 10px;
+    right: 10px;
+  }
+
+  .brand-pill {
+    display: none;
+  }
+
+  .top-search {
+    max-width: none;
+  }
+
+  .map-dock {
+    left: auto;
+    right: 10px;
+    bottom: max(46px, calc(var(--place-sheet-h, 0px) + 22px));
+    transition: bottom 0.18s ease;
+  }
+
+  .dock-btn {
+    width: 42px;
+    height: 42px;
+  }
+
+  .place-anchor {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    width: auto;
+    transform: none;
+  }
+
+  .loading-pill {
+    top: 66px;
+  }
+}
+</style>
