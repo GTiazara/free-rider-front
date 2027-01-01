@@ -7,6 +7,8 @@ class FakeUtterance {
   rate = 1;
   volume = 1;
   voice: unknown = null;
+  onend: (() => void) | null = null;
+  onerror: (() => void) | null = null;
 
   constructor(text: string) {
     this.text = text;
@@ -80,6 +82,42 @@ describe('createVoiceGuidance', () => {
 
     voice.speak('   ');
     expect(speak).toHaveBeenCalledTimes(1);
+  });
+
+  it('appelle onDone une seule fois à la fin ou en cas d’erreur de l’annonce', () => {
+    const { speak } = installSpeech([{ lang: 'fr-FR' }]);
+    const voice = createVoiceGuidance();
+    const done = vi.fn();
+
+    voice.speak('Tournez à droite', { onDone: done });
+    const utterance = speak.mock.calls[0][0] as FakeUtterance;
+    expect(utterance.onend).toBeTypeOf('function');
+    expect(utterance.onerror).toBeTypeOf('function');
+    utterance.onend?.();
+    utterance.onerror?.();
+    utterance.onend?.();
+    expect(done).toHaveBeenCalledTimes(1);
+
+    const errorDone = vi.fn();
+    voice.speak('Deuxième', { onDone: errorDone });
+    const second = speak.mock.calls[1][0] as FakeUtterance;
+    second.onerror?.();
+    expect(errorDone).toHaveBeenCalledTimes(1);
+  });
+
+  it('appelle onDone si la synthèse lève une erreur et ignore les textes vides', () => {
+    const { speak } = installSpeech();
+    const voice = createVoiceGuidance();
+    speak.mockImplementation(() => {
+      throw new Error('speech failure');
+    });
+    const done = vi.fn();
+    expect(() => voice.speak('Instruction', { onDone: done })).not.toThrow();
+    expect(done).toHaveBeenCalledTimes(1);
+
+    const emptyDone = vi.fn();
+    voice.speak('   ', { onDone: emptyDone });
+    expect(emptyDone).not.toHaveBeenCalled();
   });
 
   it('annule la synthèse et absorbe les erreurs de l’API', () => {

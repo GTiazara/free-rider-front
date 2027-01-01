@@ -7,6 +7,7 @@ import {
   formatEta,
   formatPlaceType,
   formatSpeedKmh,
+  formatTrackTime,
 } from './formatters';
 
 describe('formatters', () => {
@@ -77,6 +78,18 @@ describe('formatters', () => {
     expect(formatSpeedKmh(undefined)).toBe(fr.routing.unavailableValue);
     expect(formatSpeedKmh(-1)).toBe(fr.routing.unavailableValue);
     expect(formatSpeedKmh(Number.NaN)).toBe(fr.routing.unavailableValue);
+  });
+
+  it('formate les temps de piste au format m:ss', () => {
+    expect(formatTrackTime(0)).toBe('0:00');
+    expect(formatTrackTime(5.9)).toBe('0:05');
+    expect(formatTrackTime(59)).toBe('0:59');
+    expect(formatTrackTime(60)).toBe('1:00');
+    expect(formatTrackTime(125)).toBe('2:05');
+    expect(formatTrackTime(3605)).toBe('60:05');
+    expect(formatTrackTime(-2)).toBe('0:00');
+    expect(formatTrackTime(Number.NaN)).toBe('0:00');
+    expect(formatTrackTime(Number.POSITIVE_INFINITY)).toBe('0:00');
   });
 
   it('retourne un tiret pour une ETA invalide', () => {

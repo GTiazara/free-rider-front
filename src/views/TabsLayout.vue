@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { onMounted } from 'vue';
 import {
   IonPage,
   IonRouterOutlet,
@@ -7,13 +8,31 @@ import {
   IonTabs,
 } from '@ionic/vue';
 import { Compass, Map, Route, UserRound, Users } from 'lucide-vue-next';
+import MiniMusicPlayer from '@/components/music/MiniMusicPlayer.vue';
+import MusicPlayerSheet from '@/components/music/MusicPlayerSheet.vue';
+import { useMusicPlayer } from '@/composables/useMusicPlayer';
 import { fr } from '@/i18n/fr';
+
+const player = useMusicPlayer();
+const { currentTrack } = player;
+
+onMounted(() => {
+  void player.init();
+});
 </script>
 
 <template>
   <IonPage>
     <IonTabs>
       <IonRouterOutlet />
+
+      <MiniMusicPlayer
+        v-if="currentTrack"
+        slot="bottom"
+        @open="player.openFullPlayer()"
+      />
+
+      <MusicPlayerSheet />
 
       <IonTabBar slot="bottom" class="fr-tab-bar">
         <IonTabButton tab="carte" href="/tabs/carte">

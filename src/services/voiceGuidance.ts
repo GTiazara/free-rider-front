@@ -1,5 +1,7 @@
 export interface VoiceSpeakOptions {
   interrupt?: boolean;
+  /** Appelé une seule fois lorsque l'annonce se termine, échoue ou est annulée. */
+  onDone?: () => void;
 }
 
 export interface VoiceGuidance {
@@ -33,6 +35,15 @@ function pickFrenchVoice(synthesis: SpeechSynthesis): SpeechSynthesisVoice | nul
   }
 }
 
+function safeCall(callback: (() => void) | undefined): void {
+  if (!callback) return;
+  try {
+    callback();
+  } catch {
+    // Un callback de fin ne doit jamais perturber le guidage.
+  }
+}
+
 export function createVoiceGuidance(): VoiceGuidance {
   const synthesis = getSpeechSynthesis();
   const Utterance = getUtteranceCtor();
@@ -44,6 +55,12 @@ export function createVoiceGuidance(): VoiceGuidance {
       if (!supported || !synthesis || !Utterance) return;
       const trimmed = text.trim();
       if (trimmed.length === 0) return;
+      let doneCalled = false;
+      const done = () => {
+        if (doneCalled) return;
+        doneCalled = true;
+        safeCall(options?.onDone);
+      };
       try {
         if (options?.interrupt) {
           synthesis.cancel();
@@ -54,9 +71,12 @@ export function createVoiceGuidance(): VoiceGuidance {
         utterance.volume = 1;
         const voice = pickFrenchVoice(synthesis);
         if (voice) utterance.voice = voice;
+        utterance.onend = done;
+        utterance.onerror = done;
         synthesis.speak(utterance);
       } catch {
         // La synthèse vocale est un bonus : aucune erreur ne doit perturber le guidage.
+        done();
       }
     },
     cancel(): void {

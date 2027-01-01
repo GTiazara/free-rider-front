@@ -6,6 +6,7 @@ import {
   Compass,
   LocateFixed,
   Minus,
+  Music2,
   Navigation2,
   Plus,
   RotateCcw,
@@ -20,6 +21,7 @@ import AddressSearchBar from '@/components/search/AddressSearchBar.vue';
 import PlaceSummarySheet from '@/components/search/PlaceSummarySheet.vue';
 import { useAddressSearch } from '@/composables/useAddressSearch';
 import { useMapState } from '@/composables/useMapState';
+import { useMusicPlayer } from '@/composables/useMusicPlayer';
 import { useNavigation } from '@/composables/useNavigation';
 import { useRoutePlanner } from '@/composables/useRoutePlanner';
 import { APP_VERSION, formatAppVersion } from '@/config/appVersion';
@@ -31,6 +33,7 @@ import { withGeocodingCache } from '@/services/http/cachedGeocodingClient';
 import { withRoutingCache } from '@/services/http/cachedRoutingClient';
 import { CircuitBreaker } from '@/services/http/circuitBreaker';
 import { createRoutingClient } from '@/services/routing';
+import { createDuckingVoiceGuidance } from '@/services/music/musicDucking';
 import { createVoiceGuidance } from '@/services/voiceGuidance';
 import type { GeocodingPlace, MapCoords, MapStatus, MapViewportState } from '@/types/geo';
 import {
@@ -86,10 +89,14 @@ const routePlanner = useRoutePlanner({
   getUserLocation: () => mapState.userLocation.value,
 });
 
+const musicPlayer = useMusicPlayer();
 const navigation = useNavigation({
   geolocation: geoAdapter,
   routingClient,
-  voice: createVoiceGuidance(),
+  voice: createDuckingVoiceGuidance(createVoiceGuidance(), {
+    beginDucking: () => musicPlayer.beginDucking(),
+    endDucking: () => musicPlayer.endDucking(),
+  }),
   getRoutingContext: () => {
     const profile = routePlanner.profile.value;
     return {
@@ -371,7 +378,17 @@ function handleSimulateNavigation() {
 function handleStopNavigation() {
   navigationFollowing.value = true;
   navigation.stop();
+  musicPlayer.endDucking();
 }
+
+watch(
+  () => navigation.status.value,
+  status => {
+    if (status === 'arrived' || status === 'idle') {
+      musicPlayer.endDucking();
+    }
+  },
+);
 
 function handleNavigationFollowChange(following: boolean) {
   navigationFollowing.value = following;
@@ -415,6 +432,7 @@ onBeforeUnmount(() => {
   search.dispose();
   routePlanner.dispose();
   navigation.dispose();
+  musicPlayer.endDucking();
   window.removeEventListener('online', handleOnlineChange);
   window.removeEventListener('offline', handleOnlineChange);
   desktopMedia?.removeEventListener('change', handleWideViewportChange);
@@ -492,6 +510,27 @@ onBeforeUnmount(() => {
                 <span>{{ gpsBadgeLabel }}</span>
               </span>
             </div>
+
+            <button
+              type="button"
+              class="hud-card music-hud-btn"
+              :class="{
+                'music-hud-btn--active':
+                  musicPlayer.isPlaying.value || musicPlayer.ducking.value,
+              }"
+              :aria-label="fr.music.openPlayer"
+              :title="fr.music.openPlayer"
+              aria-haspopup="dialog"
+              :aria-expanded="musicPlayer.isFullPlayerOpen.value"
+              @click="musicPlayer.openFullPlayer()"
+            >
+              <Music2 :size="19" aria-hidden="true" />
+              <span
+                v-if="musicPlayer.isPlaying.value"
+                class="music-hud-indicator"
+                aria-hidden="true"
+              />
+            </button>
           </div>
 
           <div class="banner-stack">
@@ -830,6 +869,39 @@ onBeforeUnmount(() => {
   border-radius: 14px;
   min-height: 46px;
   flex-shrink: 0;
+}
+
+.music-hud-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  flex-shrink: 0;
+  border-radius: 14px;
+  color: var(--primary-strong);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.music-hud-btn:hover {
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+}
+
+.music-hud-btn--active {
+  color: var(--primary);
+}
+
+.music-hud-indicator {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--primary);
+  box-shadow: 0 0 0 2px #fff;
 }
 
 .banner-stack {

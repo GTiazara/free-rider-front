@@ -13,7 +13,16 @@ import type { RouteOption, RouteStep } from '@/types/routing';
 import { GeocodingApiError } from '@/services/geocoding';
 import { createNavigationStorage } from '@/services/navigationStorage';
 import { RoutingApiError } from '@/services/routing';
+import {
+  createMusicPlayer,
+  setMusicPlayerForTests,
+  type MusicPlayer,
+} from '@/composables/useMusicPlayer';
 import { useMapState } from '@/composables/useMapState';
+import { MemoryMusicRepository } from '@/services/music/musicRepository';
+import { createMusicSessionStorage } from '@/services/music/musicSessionStorage';
+import { FakeAudioEngine } from '@/services/music/testing';
+import type { MusicTrack } from '@/types/music';
 import MapView from './MapView.vue';
 
 const mockFlyTo = vi.fn();
@@ -194,6 +203,42 @@ async function selectLyon(wrapper: VueWrapper) {
   await flushPromises();
 }
 
+const musicTrack: MusicTrack = {
+  id: 'track-map',
+  fingerprint: 'balade.wav::3::1',
+  title: 'Balade nocturne',
+  artist: 'Artiste test',
+  album: '',
+  durationSeconds: 4,
+  artworkDataUrl: null,
+  fileName: 'balade.wav',
+  mimeType: 'audio/wav',
+  fileSize: 3,
+  importedAt: 1,
+};
+
+let musicPlayer: MusicPlayer | null = null;
+
+async function createTestMusicPlayer() {
+  const repository = new MemoryMusicRepository();
+  await repository.save({
+    track: musicTrack,
+    audio: new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/wav' }),
+  });
+  const engine = new FakeAudioEngine({ durationSeconds: 4 });
+  const player = createMusicPlayer({
+    engine,
+    repository,
+    sessionStorage: createMusicSessionStorage({ storage: null }),
+    createObjectURL: () => 'blob:map-music',
+    revokeObjectURL: () => {},
+  });
+  await player.init();
+  setMusicPlayerForTests(player);
+  musicPlayer = player;
+  return { player, engine };
+}
+
 describe('MapView (intégration)', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -209,6 +254,9 @@ describe('MapView (intégration)', () => {
   });
 
   afterEach(() => {
+    musicPlayer?.dispose();
+    musicPlayer = null;
+    setMusicPlayerForTests(null);
     window.localStorage.clear();
     vi.useRealTimers();
   });
@@ -556,9 +604,10 @@ describe('MapView (intégration)', () => {
     expect(wrapper.find('.nav-panel').text()).toContain(fr.navigation.destinationLabel);
     expect(wrapper.find('.nav-dial-toggle').attributes('aria-expanded')).toBe('false');
     expect(wrapper.find('.nav-dial-panel').isVisible()).toBe(false);
-    expect(mockVoiceSpeak).toHaveBeenCalledWith(fr.navigation.fallbackVerbalInstruction, {
-      interrupt: true,
-    });
+    expect(mockVoiceSpeak).toHaveBeenCalledWith(
+      fr.navigation.fallbackVerbalInstruction,
+      expect.objectContaining({ interrupt: true, onDone: expect.any(Function) }),
+    );
 
     const onSample = mockWatchPosition.mock.calls[0][0] as (sample: GeolocationSample) => void;
     onSample({ lat: 45.78, lon: 4.84, accuracy: 5, heading: 90, speed: 10, timestamp: 1 });
@@ -660,7 +709,7 @@ describe('MapView (intégration)', () => {
     expect(wrapper.find('.nav-notice-info').text()).toContain(fr.navigation.rerouted);
     expect(mockVoiceSpeak).toHaveBeenCalledWith(
       expect.stringContaining(fr.navigation.voice.rerouted),
-      { interrupt: true },
+      expect.objectContaining({ interrupt: true, onDone: expect.any(Function) }),
     );
   });
 
@@ -889,5 +938,81 @@ describe('MapView (intégration)', () => {
     expect(mockZoomIn).toHaveBeenCalledTimes(1);
     expect(mockZoomOut).toHaveBeenCalledTimes(1);
     expect(mockResetNorth).toHaveBeenCalledTimes(1);
+  });
+
+  it('atténue la musique pendant les annonces vocales puis la rétablit', async () => {
+    const { player, engine } = await createTestMusicPlayer();
+    player.setVolume(0.8);
+    await player.play();
+    expect(player.isPlaying.value).toBe(true);
+    expect(engine.volume).toBeCloseTo(0.8);
+
+    const wrapper = mountMapView();
+    await startNavigation(wrapper);
+
+    expect(player.ducking.value).toBe(true);
+    expect(engine.volume).toBeCloseTo(0.2);
+    const firstCall = mockVoiceSpeak.mock.calls.at(-1);
+    expect(firstCall?.[0]).toBe(fr.navigation.fallbackVerbalInstruction);
+    const firstOptions = firstCall?.[1] as { onDone?: () => void };
+    expect(typeof firstOptions.onDone).toBe('function');
+    firstOptions.onDone?.();
+    expect(player.ducking.value).toBe(false);
+    expect(engine.volume).toBeCloseTo(0.8);
+
+    // Un recalcul déclenche une nouvelle annonce : l'atténuation reprend.
+    const onSample = mockWatchPosition.mock.calls[0][0] as (sample: GeolocationSample) => void;
+    const far = { lat: 45.79, lon: 4.87 };
+    onSample({ ...far, accuracy: 5, heading: 0, speed: 10, timestamp: 1 });
+    onSample({ ...far, lat: far.lat + 0.0001, accuracy: 5, heading: 0, speed: 10, timestamp: 2 });
+    await flushPromises();
+    expect(player.ducking.value).toBe(true);
+    expect(engine.volume).toBeCloseTo(0.2);
+
+    // L'arrêt manuel de la navigation lève immédiatement l'atténuation.
+    await wrapper.find('.nav-dial-toggle').trigger('click');
+    await wrapper.find('.nav-stop-btn').trigger('click');
+    await flushPromises();
+    expect(player.ducking.value).toBe(false);
+    expect(engine.volume).toBeCloseTo(0.8);
+    wrapper.unmount();
+  });
+
+  it('ne laisse pas la musique atténuée quand la voix est coupée', async () => {
+    const { player, engine } = await createTestMusicPlayer();
+    player.setVolume(1);
+    await player.play();
+    const wrapper = mountMapView();
+    await startNavigation(wrapper);
+    expect(player.ducking.value).toBe(true);
+    expect(engine.volume).toBeCloseTo(0.25);
+
+    await wrapper.find('.nav-voice-btn').trigger('click');
+    expect(mockVoiceCancel).toHaveBeenCalled();
+    expect(player.ducking.value).toBe(false);
+    expect(engine.volume).toBeCloseTo(1);
+    wrapper.unmount();
+  });
+
+  it('ouvre le lecteur musical complet depuis le bouton du HUD', async () => {
+    const { player } = await createTestMusicPlayer();
+    const wrapper = mountMapView();
+
+    const button = wrapper.find('.music-hud-btn');
+    expect(button.exists()).toBe(true);
+    expect(button.attributes('aria-label')).toBe(fr.music.openPlayer);
+    expect(button.attributes('aria-haspopup')).toBe('dialog');
+    expect(button.attributes('aria-expanded')).toBe('false');
+    expect(button.classes()).not.toContain('music-hud-btn--active');
+
+    await button.trigger('click');
+    expect(player.isFullPlayerOpen.value).toBe(true);
+    expect(button.attributes('aria-expanded')).toBe('true');
+
+    await player.play();
+    await flushPromises();
+    expect(button.classes()).toContain('music-hud-btn--active');
+    expect(button.find('.music-hud-indicator').exists()).toBe(true);
+    wrapper.unmount();
   });
 });
