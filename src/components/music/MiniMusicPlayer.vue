@@ -125,6 +125,8 @@ function handleNext(): void {
   align-items: center;
   gap: 6px;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   flex-shrink: 0;
   min-height: 56px;
   padding: 6px 10px;
@@ -157,8 +159,9 @@ function handleNext(): void {
 }
 
 .mini-player-open {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -194,7 +197,9 @@ function handleNext(): void {
 }
 
 .mini-player-meta {
+  flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -205,18 +210,22 @@ function handleNext(): void {
   font-weight: 700;
   color: var(--ink);
   line-height: 1.25;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .mini-player-artist {
   font-size: 11.5px;
   color: var(--muted);
   line-height: 1.25;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .mini-player-ducking {
@@ -284,6 +293,27 @@ function handleNext(): void {
 @media (min-width: 768px) {
   .mini-player {
     padding-inline: max(16px, calc((100% - 720px) / 2));
+  }
+}
+
+@media (max-width: 360px) {
+  .mini-player {
+    gap: 4px;
+    padding: 6px 8px;
+  }
+
+  .mini-player-open {
+    gap: 8px;
+  }
+
+  .mini-player-artwork {
+    width: 34px;
+    height: 34px;
+  }
+
+  .mini-player-btn {
+    width: 38px;
+    height: 38px;
   }
 }
 </style>

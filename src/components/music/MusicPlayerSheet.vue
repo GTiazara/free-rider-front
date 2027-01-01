@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   AlertTriangle,
+  ChevronDown,
   CircleAlert,
   Disc3,
   ListMusic,
@@ -63,7 +64,12 @@ const dialogEl = ref<HTMLElement | null>(null);
 const libraryQuery = ref('');
 const sortMode = ref<MusicLibrarySort>('title');
 const confirmingClear = ref(false);
+const importErrorsExpanded = ref(false);
 let previouslyFocused: HTMLElement | null = null;
+
+const importErrorsSummary = computed(() =>
+  fr.music.importErrorsSummary.replace('{count}', String(importErrors.value.length)),
+);
 
 const libraryTracks = computed(() =>
   filterAndSortTracks(tracks.value, libraryQuery.value, sortMode.value),
@@ -171,7 +177,17 @@ function handleKeydown(event: KeyboardEvent): void {
   }
 }
 
+function handleImportErrorsToggle(event: Event): void {
+  const details = event.target as HTMLDetailsElement | null;
+  importErrorsExpanded.value = details?.open ?? false;
+}
+
+watch(importErrors, () => {
+  importErrorsExpanded.value = false;
+});
+
 watch(isFullPlayerOpen, async open => {
+  importErrorsExpanded.value = false;
   if (open) {
     confirmingClear.value = false;
     if (typeof document !== 'undefined') {
@@ -427,12 +443,31 @@ onBeforeUnmount(() => {
             <p v-if="importNotice" class="music-import-notice" role="status">
               {{ importNotice }}
             </p>
-            <ul v-if="importErrors.length > 0" class="music-import-errors" role="alert">
-              <li v-for="(error, index) in importErrors" :key="`${error.code}-${error.fileName}-${index}`">
-                <CircleAlert :size="14" aria-hidden="true" />
-                <span>{{ importErrorMessage(error) }}</span>
-              </li>
-            </ul>
+            <details
+              v-if="importErrors.length > 0"
+              class="music-import-errors"
+              :open="importErrorsExpanded"
+              @toggle="handleImportErrorsToggle"
+            >
+              <summary class="music-import-errors-summary">
+                <CircleAlert :size="15" aria-hidden="true" />
+                <span class="music-import-errors-summary-label">{{ importErrorsSummary }}</span>
+                <ChevronDown
+                  :size="16"
+                  aria-hidden="true"
+                  class="music-import-errors-chevron"
+                />
+              </summary>
+              <ul class="music-import-errors-list">
+                <li
+                  v-for="(error, index) in importErrors"
+                  :key="`${error.code}-${error.fileName}-${index}`"
+                >
+                  <CircleAlert :size="14" aria-hidden="true" />
+                  <span>{{ importErrorMessage(error) }}</span>
+                </li>
+              </ul>
+            </details>
 
             <div
               v-if="confirmingClear"
@@ -555,6 +590,9 @@ onBeforeUnmount(() => {
   position: fixed;
   inset: 0;
   z-index: 2000;
+  width: 100%;
+  max-width: 100vw;
+  overflow-x: hidden;
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -566,6 +604,8 @@ onBeforeUnmount(() => {
 
 .music-player-sheet {
   width: min(640px, 100%);
+  max-width: 100%;
+  min-width: 0;
   max-height: min(88vh, 760px);
   display: flex;
   flex-direction: column;
@@ -591,6 +631,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
   padding: 10px 18px 12px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -600,7 +641,9 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
 }
 
 .music-header h2 {
@@ -609,20 +652,34 @@ onBeforeUnmount(() => {
   font-weight: 800;
   letter-spacing: -0.2px;
   color: var(--ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.music-close-btn {
+  flex-shrink: 0;
 }
 
 .music-scroll {
+  min-width: 0;
+  max-width: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 16px 18px calc(20px + env(safe-area-inset-bottom));
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
 }
 
 .music-now-playing,
 .music-library {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .music-now-head {
@@ -630,6 +687,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 14px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .music-artwork {
@@ -652,7 +710,9 @@ onBeforeUnmount(() => {
 }
 
 .music-now-meta {
+  flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
   display: grid;
   gap: 2px;
 }
@@ -663,21 +723,29 @@ onBeforeUnmount(() => {
   font-weight: 750;
   color: var(--ink);
   line-height: 1.25;
+  white-space: normal;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .music-now-artist {
   margin: 0;
   font-size: 13.5px;
   color: var(--text);
+  line-height: 1.3;
+  white-space: normal;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .music-now-album {
   margin: 0;
   font-size: 12.5px;
   color: var(--muted);
+  line-height: 1.3;
+  white-space: normal;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .music-missing {
@@ -689,6 +757,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .music-time {
@@ -697,6 +767,7 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   min-width: 34px;
+  flex-shrink: 0;
   text-align: center;
 }
 
@@ -715,26 +786,51 @@ onBeforeUnmount(() => {
 .music-ducking {
   margin: 0;
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 7px;
   justify-self: start;
+  max-width: 100%;
   padding: 5px 10px;
   border-radius: 999px;
   background: var(--accent-soft);
   color: #92400e;
   font-size: 12px;
   font-weight: 650;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.music-ducking svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.music-ducking span {
+  min-width: 0;
 }
 
 .music-error {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  align-items: flex-start;
+  overflow-wrap: anywhere;
+}
+
+.music-error span {
+  min-width: 0;
 }
 
 .music-controls {
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-wrap: wrap;
   gap: 10px;
+  row-gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .music-ctrl-btn {
@@ -780,6 +876,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .music-volume-range {
@@ -792,12 +890,20 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   padding: 14px;
   border-radius: 14px;
   background: var(--surface-2);
   color: var(--muted);
   font-size: 13px;
   font-weight: 600;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.music-no-track span {
+  min-width: 0;
 }
 
 .music-library {
@@ -811,6 +917,13 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.music-library-header > div:first-child {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .music-library-header h3 {
@@ -818,12 +931,16 @@ onBeforeUnmount(() => {
   font-size: 15px;
   font-weight: 750;
   color: var(--ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .music-library-count {
   margin: 2px 0 0;
   font-size: 12px;
   color: var(--muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .music-library-actions {
@@ -831,14 +948,28 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.music-library-actions .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.25;
 }
 
 .music-hint,
 .music-local-notice {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
   font-size: 12px;
   line-height: 1.45;
   color: var(--muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .music-local-notice {
@@ -848,40 +979,114 @@ onBeforeUnmount(() => {
 
 .music-storage-warning {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  align-items: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .music-import-notice {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
   padding: 8px 10px;
   border-radius: 10px;
   background: var(--success-soft);
   color: var(--success);
   font-size: 12.5px;
   font-weight: 650;
-}
-
-.music-import-errors {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 5px;
-}
-
-.music-import-errors li {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 7px 10px;
-  border-radius: 10px;
-  background: var(--danger-soft);
-  color: #9f1239;
-  font-size: 12.5px;
   line-height: 1.35;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 
-.music-import-errors svg {
+.music-import-errors {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  border: 1px solid #fecdd3;
+  border-radius: 12px;
+  background: var(--danger-soft);
+  color: #9f1239;
+  overflow: hidden;
+}
+
+.music-import-errors-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 9px 12px;
+  list-style: none;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: none;
+}
+
+.music-import-errors-summary::-webkit-details-marker {
+  display: none;
+}
+
+.music-import-errors-summary::marker {
+  content: '';
+}
+
+.music-import-errors-summary:hover {
+  background: rgba(255, 255, 255, 0.45);
+}
+
+.music-import-errors-summary svg {
+  flex-shrink: 0;
+}
+
+.music-import-errors-summary-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.music-import-errors-chevron {
+  margin-left: auto;
+  transition: transform 0.15s ease;
+}
+
+.music-import-errors[open] .music-import-errors-chevron {
+  transform: rotate(180deg);
+}
+
+.music-import-errors-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 12px 10px;
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.music-import-errors-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.55);
+  color: #9f1239;
+  font-size: 12.5px;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.music-import-errors-list li span {
+  min-width: 0;
+}
+
+.music-import-errors-list svg {
   flex-shrink: 0;
   margin-top: 2px;
 }
@@ -889,6 +1094,8 @@ onBeforeUnmount(() => {
 .music-clear-confirm {
   display: grid;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   padding: 12px;
   border-radius: 12px;
   background: var(--danger-soft);
@@ -900,6 +1107,8 @@ onBeforeUnmount(() => {
   font-size: 13.5px;
   font-weight: 750;
   color: #9f1239;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .music-clear-desc {
@@ -907,6 +1116,8 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 1.45;
   color: #9f1239;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .music-clear-actions {
@@ -915,6 +1126,13 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
   flex-wrap: wrap;
   margin-top: 4px;
+}
+
+.music-clear-actions .btn {
+  white-space: normal;
+  min-width: 0;
+  max-width: 100%;
+  text-align: center;
 }
 
 .music-danger-btn {
@@ -931,11 +1149,14 @@ onBeforeUnmount(() => {
   gap: 8px;
   align-items: center;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .music-search-field {
-  flex: 1;
-  min-width: 170px;
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -949,6 +1170,7 @@ onBeforeUnmount(() => {
 
 .music-search-input {
   flex: 1;
+  width: 100%;
   min-width: 0;
   border: 0;
   background: transparent;
@@ -959,6 +1181,8 @@ onBeforeUnmount(() => {
 
 .music-sort {
   min-height: 40px;
+  min-width: 0;
+  max-width: 100%;
   padding: 0 10px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -976,13 +1200,18 @@ onBeforeUnmount(() => {
   color: var(--muted);
   background: var(--surface-2);
   border-radius: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .music-track-list {
   list-style: none;
   margin: 0;
   padding: 0;
+  min-width: 0;
+  max-width: 100%;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
 }
 
@@ -990,6 +1219,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
   border-radius: 12px;
   border: 1px solid transparent;
   background: transparent;
@@ -1010,8 +1241,9 @@ onBeforeUnmount(() => {
 }
 
 .music-track-select {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1026,7 +1258,9 @@ onBeforeUnmount(() => {
 }
 
 .music-track-main {
+  flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -1036,17 +1270,23 @@ onBeforeUnmount(() => {
   font-size: 13.5px;
   font-weight: 700;
   color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.3;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .music-track-sub {
   font-size: 11.5px;
   color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.3;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .music-track-missing {
@@ -1060,6 +1300,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .music-track-delete {
@@ -1079,6 +1320,8 @@ onBeforeUnmount(() => {
   justify-items: center;
   text-align: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   padding: 20px 14px;
   border-radius: 14px;
   background: var(--surface-2);
@@ -1100,6 +1343,8 @@ onBeforeUnmount(() => {
   font-size: 14px;
   font-weight: 750;
   color: var(--ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .music-empty-desc {
@@ -1108,6 +1353,8 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .sr-only {
@@ -1133,13 +1380,57 @@ onBeforeUnmount(() => {
   }
 }
 
-@media (max-width: 420px) {
+@media (max-width: 480px) {
+  .music-scroll {
+    padding: 12px 14px calc(18px + env(safe-area-inset-bottom));
+    gap: 14px;
+  }
+
+  .music-header {
+    padding: 8px 14px 10px;
+  }
+
+  .music-artwork {
+    width: 62px;
+    height: 62px;
+    border-radius: 14px;
+  }
+
+  .music-now-head {
+    gap: 12px;
+  }
+
   .music-library-actions {
     width: 100%;
   }
 
   .music-library-actions .btn {
-    flex: 1;
+    flex: 1 1 100%;
+  }
+
+  .music-library-tools {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .music-search-field,
+  .music-sort {
+    width: 100%;
+    flex: 1 1 auto;
+  }
+
+  .music-controls {
+    gap: 6px;
+  }
+
+  .music-ctrl-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .music-ctrl-btn--play {
+    width: 54px;
+    height: 54px;
   }
 
   .music-now-title {

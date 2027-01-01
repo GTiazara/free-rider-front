@@ -181,6 +181,7 @@ export const fr = {
     importing: 'Import en cours…',
     importedSummary: '{count} morceau(x) importé(s).',
     importEmpty: 'Aucun fichier sélectionné.',
+    importErrorsSummary: '{count} erreur(s) d’import',
     localOnlyNotice: 'Stockage local uniquement : aucun envoi en ligne.',
     errors: {
       unsupported: 'Format non pris en charge : {file}',

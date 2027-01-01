@@ -239,6 +239,19 @@ describe('MusicPlayerSheet', () => {
     ]);
     expect(input.value).toBe('');
 
+    const details = q<HTMLDetailsElement>('.music-import-errors');
+    const summary = q<HTMLElement>('.music-import-errors-summary');
+    expect(details.open).toBe(false);
+    expect(summary.textContent).toContain(
+      fr.music.importErrorsSummary.replace('{count}', '3'),
+    );
+    summary.click();
+    await nextTick();
+    expect(details.open).toBe(true);
+    summary.click();
+    await nextTick();
+    expect(details.open).toBe(false);
+
     expect(document.querySelector('.music-now-title')?.textContent).toBe('Titre image');
     expect(document.querySelector('.music-now-artist')?.textContent).toBe('Artiste image');
     expect(document.querySelector('.music-now-album')?.textContent).toBe('Album image');
@@ -519,5 +532,82 @@ describe('MusicPlayerSheet', () => {
     await vi.waitFor(() => expect(player!.tracks.value).toHaveLength(0));
     await nextTick();
     expect(document.querySelector('.music-empty')).not.toBeNull();
+  });
+
+  it('replie le résumé des erreurs à chaque nouvel import et à la réouverture de la modale', async () => {
+    const harness = createTestPlayer();
+    player = harness.player;
+    setMusicPlayerForTests(player);
+    await player.init();
+    wrapper = mount(MusicPlayerSheet, { attachTo: document.body });
+    await openSheet(player);
+
+    const firstBad = new File([Uint8Array.from([98, 111, 110, 106, 111, 117, 114])], 'faux1.wav', {
+      type: 'audio/wav',
+      lastModified: 1,
+    });
+    const secondBad = new File([Uint8Array.from([98, 111, 110, 106, 111, 117, 114])], 'faux2.wav', {
+      type: 'audio/wav',
+      lastModified: 2,
+    });
+    await player.importFiles([firstBad]);
+    await nextTick();
+    let details = q<HTMLDetailsElement>('.music-import-errors');
+    expect(details.open).toBe(false);
+    expect(q<HTMLElement>('.music-import-errors-summary').textContent).toContain(
+      fr.music.importErrorsSummary.replace('{count}', '1'),
+    );
+
+    q<HTMLElement>('.music-import-errors-summary').click();
+    await nextTick();
+    expect(details.open).toBe(true);
+
+    await player.importFiles([secondBad]);
+    await nextTick();
+    details = q<HTMLDetailsElement>('.music-import-errors');
+    expect(details.open).toBe(false);
+    expect(queryAll('.music-import-errors li').map(li => li.textContent?.trim())).toEqual([
+      fr.music.errors.corrupt.replace('{file}', 'faux2.wav'),
+    ]);
+
+    q<HTMLElement>('.music-import-errors-summary').click();
+    await nextTick();
+    expect(details.open).toBe(true);
+    q<HTMLButtonElement>('.music-close-btn').click();
+    await nextTick();
+    await openSheet(player);
+    expect(q<HTMLDetailsElement>('.music-import-errors').open).toBe(false);
+  });
+
+  it('affiche les métadonnées longues sans troncature et garde tous les morceaux listés', async () => {
+    const harness = createTestPlayer();
+    player = harness.player;
+    setMusicPlayerForTests(player);
+    await player.init();
+    const title =
+      'Titre interminable pour vérifier le retour à la ligne SansAucunEspaceSupercalifragilisticexpialidocious';
+    const artist =
+      'Artiste au nom tout aussi interminable avec plusieurs mots pour tester la largeur du téléphone';
+    const album = 'Album référence avec un libellé très long qui ne doit jamais déborder de l’écran';
+    await player.importFiles([
+      wav('long.wav', { title, artist, album, durationSeconds: 4 }, 1_700_000_000_031),
+      wav('court.wav', { title: 'Court', artist: 'Artiste B', durationSeconds: 4 }, 1_700_000_000_032),
+    ]);
+    wrapper = mount(MusicPlayerSheet, { attachTo: document.body });
+    await openSheet(player);
+
+    expect(document.querySelector('.music-now-title')?.textContent).toBe(title);
+    expect(document.querySelector('.music-now-artist')?.textContent).toBe(artist);
+    expect(document.querySelector('.music-now-album')?.textContent).toBe(album);
+
+    const items = queryAll<HTMLLIElement>('.music-track-item');
+    expect(items).toHaveLength(2);
+    const longItem = items.find(item => item.textContent?.includes(title))!;
+    expect(longItem.querySelector('.music-track-title')?.textContent).toBe(title);
+    expect(longItem.querySelector('.music-track-sub')?.textContent).toContain(artist);
+    expect(longItem.querySelector('.music-track-sub')?.textContent).toContain(album);
+    expect(longItem.querySelector('.music-track-duration')?.textContent).toContain('0:04');
+    expect(longItem.querySelector('.music-track-delete')).not.toBeNull();
+    expect(document.querySelector('.music-library-count')?.textContent).toContain('2');
   });
 });

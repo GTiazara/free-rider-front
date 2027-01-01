@@ -1,8 +1,10 @@
 # logposemap-front
 
-Frontend mobile-first de **LogPoseMap** (version `0.4.0`) — Vue 3 + TypeScript + Ionic Vue + Capacitor + MapLibre.
+Frontend mobile-first de **LogPoseMap** (version `0.4.1`) — Vue 3 + TypeScript + Ionic Vue + Capacitor + MapLibre.
 
 ## Fonctionnalités 0.4.0
+
+- **0.4.1 — Correctifs d'interface mobile du lecteur de musique** : aucun scroll horizontal sur mobile (document, onglets, mini-lecteur, modale et `.music-scroll`) aux largeurs 320, 360 et 390 px, y compris avec des textes très longs et plusieurs morceaux ; titres, artistes, albums, notices et noms de fichiers passent à la ligne au lieu d'être tronqués ; recherche + tri empilés et actions/contrôles adaptés sans chevauchement ; erreurs d'import regroupées dans un dépliant accessible `<details>`/`<summary>` fermé par défaut avec compteur (« N erreur(s) d’import ») et chevron, détail affiché au clic ou au clavier ; liste des morceaux complète après import et rechargement (tri, piste courante, durée, suppression).
 
 - **Lecteur de musique local** : import multi-fichiers (MP3, M4A/AAC, OGG/Opus, WAV, FLAC selon l'appareil) avec messages d'erreur français par fichier (non pris en charge, vide/corrompu, doublon, stockage), stockage unique des fichiers sur l'appareil (`IndexedDbMusicRepository` sur le web, `CapacitorFilesystemMusicRepository` via `@capacitor/filesystem` sur mobile, repli mémoire silencieux) et aucun envoi réseau du contenu audio.
 - **Métadonnées et bibliothèque** : lecture des tags ID3v2.2/2.3/2.4 (`TIT2`, `TPE1`, `TALB`, `TLEN`, `APIC` JPEG/PNG ≤ 1 Mo) et WAV RIFF (`fmt `, `data`, `LIST/INFO`, `id3 `), repli sur le nom de fichier ; liste des morceaux, recherche insensible à la casse/aux accents, tri titre/artiste/durée, suppression unitaire et effacement complet confirmé en deux temps, fichiers introuvables signalés.
@@ -10,7 +12,7 @@ Frontend mobile-first de **LogPoseMap** (version `0.4.0`) — Vue 3 + TypeScript
 - **Interface discrète** : mini-lecteur `.mini-player` dans le slot `bottom` d'`IonTabs` avant la barre d'onglets (toujours 5 onglets, carte et `ResizeObserver` ajustés, aucun masquage de la carte, du HUD, des cadrans ronds, des notices, de l'échelle ni de l'attribution), lecteur complet `.music-player-sheet` en modale accessible (`role="dialog" aria-modal="true"`, téléportée dans `body`, fermeture par Échap/fond/bouton sans couper la lecture) et bouton `.music-hud-btn` dans le HUD de la carte.
 - **Coexistence avec le guidage vocal** : décorateur `createDuckingVoiceGuidance` autour de `VoiceGuidance` (`onDone` optionnel + minuteur de secours `estimateSpeechDurationMs`), atténuation à 25 % du volume pendant une annonce puis rétablissement automatique, sans mise en pause ni action quand la voix est muette ; levée à l'arrêt, à l'arrivée et au démontage de `MapView`.
 - **Patterns d'architecture musique** : Strategy/Adapter (`AudioEngine`, `MusicRepository`, `MediaSessionAdapter`), Factory (`createMusicPlayer`, `createMusicRepository`, `createAudioEngine`), Decorator/Proxy (`createDuckingVoiceGuidance`), Repository (IndexedDB/Filesystem/mémoire), Facade (`useMusicPlayer`), Observer (événements moteur), State (règles de file de lecture pures).
-- **Captures E2E inspectées** : `music-library.png`, `music-mini-player.png`, `music-persisted.png`, `music-ducking.png` (desktop et mobile) ; `npx cap sync` exécuté sans erreur (aucun projet natif `android/`/`ios/` dans le dépôt).
+- **Captures E2E inspectées** : `music-library.png`, `music-mini-player.png`, `music-persisted.png`, `music-ducking.png`, `music-import-errors.png`, `mobile-music-long-text.png` (desktop et mobile) ; `npx cap sync` exécuté sans erreur (aucun projet natif `android/`/`ios/` dans le dépôt).
 - Barre de navigation inférieure à 5 onglets (`Carte`, `Explorer`, `Communauté`, `Trajets`, `Profil`).
 - Carte interactive MapLibre / OpenStreetMap plein écran (déplacement, zoom, orientation, boussole, échelle).
 - Localisation utilisateur sur action explicite avec gestion du refus de permission et d'indisponibilité GPS.

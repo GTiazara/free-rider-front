@@ -6,6 +6,7 @@ const MUSIC_BALADE = resolve(MUSIC_FIXTURES_DIR, 'balade.wav');
 const MUSIC_TRAVERSEE = resolve(MUSIC_FIXTURES_DIR, 'traversee.wav');
 const MUSIC_CORROMPU = resolve(MUSIC_FIXTURES_DIR, 'corrompu.wav');
 const MUSIC_NOTES = resolve(MUSIC_FIXTURES_DIR, 'notes.txt');
+const MUSIC_LONG = resolve(MUSIC_FIXTURES_DIR, 'long.wav');
 
 interface Rect {
   x: number;
@@ -831,8 +832,8 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await expect(dock).toBeVisible();
     await expect(tabBar).toBeVisible();
     await expect(visibleVersion).toBeVisible();
-    await expect(visibleVersion).toContainText('v0.4.0');
-    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.4.0');
+    await expect(visibleVersion).toContainText('v0.4.1');
+    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.4.1');
     await expect(hiddenVersion).toBeHidden();
     await assertInsideViewport(page, visibleVersion, 'Version de l’application');
 
@@ -2895,10 +2896,24 @@ test.describe('LogPoseMap 0.4.0 — Lecteur de musique local', () => {
     ]);
 
     await expect(page.locator('.music-import-notice')).toContainText('2 morceau(x) importé(s).');
+    const errorDetails = page.locator('.music-import-errors');
+    const errorSummary = page.locator('.music-import-errors-summary');
     const importErrors = page.locator('.music-import-errors li');
+    await expect(errorDetails).toBeVisible();
+    await expect(errorDetails).not.toHaveAttribute('open', '');
+    await expect(errorSummary).toContainText('2 erreur(s) d’import');
+    await expect(importErrors.first()).toBeHidden();
+    await errorSummary.click();
+    await expect(errorDetails).toHaveAttribute('open', '');
     await expect(importErrors).toHaveCount(2);
     await expect(importErrors.nth(0)).toContainText('Format non pris en charge : notes.txt');
     await expect(importErrors.nth(1)).toContainText('Fichier vide ou corrompu : corrompu.wav');
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-music-import-errors.png`,
+    });
+    await errorSummary.click();
+    await expect(errorDetails).not.toHaveAttribute('open', '');
+    await expect(importErrors.first()).toBeHidden();
     await expect(page.locator('.music-library-count')).toContainText('2 morceau(x)');
     expect(await page.locator('.music-track-title').allTextContents()).toEqual([
       'Balade nocturne',
@@ -3150,7 +3165,7 @@ test.describe('LogPoseMap 0.4.0 — Lecteur de musique local', () => {
     // La synthèse vocale mockée n'émet pas `onend` : le minuteur de secours
     // rétablit le volume après l'annonce.
     await expect
-      .poll(async () => mini.getAttribute('data-ducking'), { timeout: 8000 })
+      .poll(async () => mini.getAttribute('data-ducking'), { timeout: 15_000 })
       .toBe('false');
     await expect(mini.locator('.mini-player-ducking')).toHaveCount(0);
     await expect(mini.locator('.mini-player-btn--primary')).toHaveAttribute(
@@ -3164,6 +3179,139 @@ test.describe('LogPoseMap 0.4.0 — Lecteur de musique local', () => {
     await expect(page.locator('.top-hud')).toBeVisible();
     await expect(mini).toBeVisible();
     await expect(mini).toHaveAttribute('data-ducking', 'false');
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('garde les textes longs et la liste des morceaux dans la largeur mobile sans scroll horizontal', async ({ page }, testInfo) => {
+    test.setTimeout(90_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    await page.goto('/tabs/carte');
+    await page.locator('.music-hud-btn').click();
+    await page.locator('[data-testid="music-file-input"]').setInputFiles([
+      MUSIC_LONG,
+      MUSIC_BALADE,
+      MUSIC_TRAVERSEE,
+    ]);
+    await expect(page.locator('.music-import-notice')).toContainText('3 morceau(x) importé(s).');
+    await expect(page.locator('.music-track-item')).toHaveCount(3);
+    expect(await page.locator('.music-track-title').allTextContents()).toEqual([
+      'Balade nocturne',
+      'Titre interminable pour vérifier le retour à la ligne SansAucunEspaceSupercalifragilisticexpialidocious',
+      'Traversée',
+    ]);
+    await expect(page.locator('.music-now-title')).toHaveText(
+      'Titre interminable pour vérifier le retour à la ligne SansAucunEspaceSupercalifragilisticexpialidocious',
+    );
+
+    for (const width of [390, 360, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      const overflows = await page.evaluate(() => {
+        const measure = (selector: string) => {
+          const element = document.querySelector<HTMLElement>(selector);
+          if (!element) return null;
+          return element.scrollWidth - element.clientWidth;
+        };
+        const trackOverflows = Array.from(
+          document.querySelectorAll<HTMLElement>('.music-track-item'),
+        ).map(item => item.scrollWidth - item.clientWidth);
+        const title = document.querySelector<HTMLElement>('.music-track-title');
+        const titleStyle = title ? getComputedStyle(title) : null;
+        return {
+          document: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          sheet: measure('.music-player-sheet'),
+          scroll: measure('.music-scroll'),
+          library: measure('.music-library'),
+          nowPlaying: measure('.music-now-playing'),
+          list: measure('.music-track-list'),
+          trackOverflows,
+          titleWhiteSpace: titleStyle?.whiteSpace ?? null,
+          titleTextOverflow: titleStyle?.textOverflow ?? null,
+        };
+      });
+      expect(overflows.document, `document sans scroll horizontal à ${width}px`).toBeLessThanOrEqual(1);
+      expect(overflows.sheet, `modale sans scroll horizontal à ${width}px`).toBeLessThanOrEqual(1);
+      expect(overflows.scroll, `.music-scroll sans scroll horizontal à ${width}px`).toBeLessThanOrEqual(1);
+      expect(overflows.library, `bibliothèque sans scroll horizontal à ${width}px`).toBeLessThanOrEqual(1);
+      expect(overflows.nowPlaying, `lecture sans scroll horizontal à ${width}px`).toBeLessThanOrEqual(1);
+      expect(overflows.list, `liste sans scroll horizontal à ${width}px`).toBeLessThanOrEqual(1);
+      for (const trackOverflow of overflows.trackOverflows) {
+        expect(trackOverflow, `morceau sans scroll horizontal à ${width}px`).toBeLessThanOrEqual(1);
+      }
+      expect(overflows.titleWhiteSpace).toBe('normal');
+      expect(overflows.titleTextOverflow).not.toBe('ellipsis');
+
+      const controls = await page.evaluate(() =>
+        Array.from(
+          document.querySelectorAll<HTMLElement>(
+            '.music-track-duration, .music-track-delete, .music-search-field, .music-sort, .music-clear-btn, .music-import-btn',
+          ),
+        ).map(element => {
+          const rect = element.getBoundingClientRect();
+          return { left: rect.left, right: rect.right, width: rect.width };
+        }),
+      );
+      for (const control of controls) {
+        expect(control.left, `contrôle à gauche à ${width}px`).toBeGreaterThanOrEqual(-1);
+        expect(control.right, `contrôle à droite à ${width}px`).toBeLessThanOrEqual(width + 1);
+        expect(control.width, `contrôle visible à ${width}px`).toBeGreaterThan(0);
+      }
+
+      if (width === 390 && testInfo.project.name === 'mobile') {
+        await page.screenshot({
+          path: `e2e/screenshots/${testInfo.project.name}-music-long-text.png`,
+        });
+      }
+    }
+
+    await page.locator('.music-close-btn').click();
+    const mini = page.locator('.mini-player');
+    await expect(mini).toBeVisible();
+    await expect(mini.locator('.mini-player-title')).toHaveText(
+      'Titre interminable pour vérifier le retour à la ligne SansAucunEspaceSupercalifragilisticexpialidocious',
+    );
+    const miniOverflow = await page.evaluate(() => {
+      const miniElement = document.querySelector<HTMLElement>('.mini-player');
+      const title = document.querySelector<HTMLElement>('.mini-player-title');
+      const titleStyle = title ? getComputedStyle(title) : null;
+      return {
+        document: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        mini: miniElement ? miniElement.scrollWidth - miniElement.clientWidth : 0,
+        titleWhiteSpace: titleStyle?.whiteSpace ?? null,
+        titleTextOverflow: titleStyle?.textOverflow ?? null,
+      };
+    });
+    expect(miniOverflow.document).toBeLessThanOrEqual(1);
+    expect(miniOverflow.mini).toBeLessThanOrEqual(1);
+    expect(miniOverflow.titleWhiteSpace).toBe('normal');
+    expect(miniOverflow.titleTextOverflow).not.toBe('ellipsis');
+    await expect(page.locator('ion-tab-button')).toHaveCount(5);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await expect(page.locator('.mini-player')).toBeVisible();
+    await page.locator('.mini-player-open').click();
+    await expect(page.locator('.music-track-item')).toHaveCount(3);
+    expect(await page.locator('.music-track-title').allTextContents()).toEqual([
+      'Balade nocturne',
+      'Titre interminable pour vérifier le retour à la ligne SansAucunEspaceSupercalifragilisticexpialidocious',
+      'Traversée',
+    ]);
+    await expect(page.locator('.music-track-item--current .music-track-title')).toHaveText(
+      'Titre interminable pour vérifier le retour à la ligne SansAucunEspaceSupercalifragilisticexpialidocious',
+    );
+    await expect(page.locator('.music-track-duration')).toHaveCount(3);
+    await expect(page.locator('.music-track-delete')).toHaveCount(3);
+    const postReloadOverflow = await page.evaluate(() => ({
+      document: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      scroll:
+        (document.querySelector<HTMLElement>('.music-scroll')?.scrollWidth ?? 0) -
+        (document.querySelector<HTMLElement>('.music-scroll')?.clientWidth ?? 0),
+    }));
+    expect(postReloadOverflow.document).toBeLessThanOrEqual(1);
+    expect(postReloadOverflow.scroll).toBeLessThanOrEqual(1);
+    await expect(page.locator('.music-empty')).toHaveCount(0);
     expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
   });
 });

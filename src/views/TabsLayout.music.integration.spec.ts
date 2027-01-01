@@ -148,6 +148,71 @@ describe('TabsLayout avec lecteur musical (intégration)', () => {
     expect(player.isPlaying.value).toBe(true);
   });
 
+  it('conserve un titre et un artiste très longs dans le mini-lecteur avec toujours 5 onglets', async () => {
+    const longTitle =
+      'Titre interminable pour vérifier le retour à la ligne SansAucunEspaceSupercalifragilisticexpialidocious';
+    const longArtist =
+      'Artiste au nom tout aussi interminable avec plusieurs mots pour tester la largeur du téléphone';
+    const longAlbum = 'Album référence avec un libellé très long qui ne doit jamais déborder de l’écran';
+    const repository = new MemoryMusicRepository();
+    await repository.save({
+      track: {
+        ...storedTrack,
+        id: 'track-long',
+        fingerprint: 'long.wav::3::2',
+        title: longTitle,
+        artist: longArtist,
+        album: longAlbum,
+        fileName: 'long.wav',
+      },
+      audio: new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/wav' }),
+    });
+    const engine = new FakeAudioEngine({ durationSeconds: 4 });
+    player = createMusicPlayer({
+      engine,
+      repository,
+      sessionStorage: createMusicSessionStorage({ storage: null }),
+      createObjectURL: () => 'blob:long',
+      revokeObjectURL: () => {},
+    });
+    setMusicPlayerForTests(player);
+
+    const router = createRouter({ history: createMemoryHistory(), routes });
+    await router.push('/tabs/carte');
+    await router.isReady();
+    const wrapper = mount(
+      {
+        components: { IonApp, IonRouterOutlet },
+        template: '<IonApp><IonRouterOutlet /></IonApp>',
+      },
+      {
+        global: {
+          plugins: [[IonicVue, { mode: 'ios' }], router],
+        },
+      },
+    );
+    await flushPromises();
+    await nextTick();
+    await flushPromises();
+    await nextTick();
+
+    const mini = wrapper.find('.mini-player');
+    expect(mini.exists()).toBe(true);
+    expect(mini.find('.mini-player-title').text()).toBe(longTitle);
+    expect(mini.find('.mini-player-artist').text()).toBe(longArtist);
+    expect(wrapper.findAll('ion-tab-button')).toHaveLength(5);
+    const tabBar = wrapper.find('ion-tab-bar');
+    const position = mini.element.compareDocumentPosition(tabBar.element);
+    expect(position & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await router.push('/tabs/profil');
+    await flushPromises();
+    await nextTick();
+    expect(wrapper.findAll('ion-tab-button')).toHaveLength(5);
+    expect(wrapper.find('.mini-player').exists()).toBe(true);
+    expect(wrapper.find('.mini-player-title').text()).toBe(longTitle);
+  });
+
   it('n’affiche aucun mini-lecteur quand la bibliothèque est vide et garde 5 onglets', async () => {
     const engine = new FakeAudioEngine();
     player = createMusicPlayer({

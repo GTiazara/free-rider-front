@@ -151,4 +151,21 @@ describe('MiniMusicPlayer', () => {
     wrapper = mount(MiniMusicPlayer);
     expect(wrapper.find('.mini-player-title').text()).toBe('Mon morceau.wav');
   });
+
+  it('conserve intégralement un titre et un artiste très longs dans le mini-lecteur', async () => {
+    const harness = createTestPlayer();
+    player = harness.player;
+    setMusicPlayerForTests(player);
+    await player.init();
+    const longTitle =
+      'Titre interminable pour vérifier le retour à la ligne SansAucunEspaceSupercalifragilisticexpialidocious';
+    const longArtist =
+      'Artiste au nom tout aussi interminable avec plusieurs mots pour tester la largeur du téléphone';
+    await player.importFiles([wav('long.wav', { title: longTitle, artist: longArtist })]);
+
+    wrapper = mount(MiniMusicPlayer);
+    expect(wrapper.find('.mini-player-title').text()).toBe(longTitle);
+    expect(wrapper.find('.mini-player-artist').text()).toBe(longArtist);
+    expect(wrapper.find('.mini-player').text()).toContain(longTitle);
+  });
 });

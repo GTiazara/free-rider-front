@@ -71,6 +71,20 @@ writeFileSync(
 );
 
 writeFileSync(
+  join(directory, 'long.wav'),
+  createWav({
+    durationSeconds: 4,
+    metadata: {
+      title:
+        'Titre interminable pour vérifier le retour à la ligne SansAucunEspaceSupercalifragilisticexpialidocious',
+      artist:
+        'Artiste au nom tout aussi interminable avec plusieurs mots pour tester la largeur du téléphone',
+      album: 'Album référence avec un libellé très long qui ne doit jamais déborder de l’écran',
+    },
+  }),
+);
+
+writeFileSync(
   join(directory, 'corrompu.wav'),
   Buffer.from('ceci-n-est-pas-un-fichier-audio', 'utf8'),
 );
