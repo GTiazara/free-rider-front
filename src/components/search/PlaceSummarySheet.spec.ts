@@ -1,5 +1,6 @@
 import { mount } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
+import { DATA_SOURCES } from '@/config/dataSources';
 import PlaceSummarySheet from './PlaceSummarySheet.vue';
 
 describe('PlaceSummarySheet', () => {
@@ -20,6 +21,13 @@ describe('PlaceSummarySheet', () => {
     expect(wrapper.text()).toContain('Place Bellecour');
     expect(wrapper.text()).toContain('69002 Lyon, France');
     expect(wrapper.text()).toContain('45.75781, 4.83202');
+    const dataNote = wrapper.find('.sheet-data-note');
+    expect(dataNote.exists()).toBe(true);
+    expect(dataNote.findAll('a').map(link => link.attributes('href'))).toEqual([
+      DATA_SOURCES.openStreetMapCopyright.url,
+      DATA_SOURCES.photon.url,
+      DATA_SOURCES.nominatim.url,
+    ]);
 
     await wrapper.find('button[aria-label="Fermer la fiche du lieu"]').trigger('click');
     expect(wrapper.emitted('close')).toHaveLength(1);

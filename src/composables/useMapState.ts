@@ -7,6 +7,7 @@ import type {
   MapStatus,
   MapViewportState,
 } from '@/types/geo';
+import type { NearbyPoi, PoiMapResults } from '@/types/poi';
 
 const config = getMapConfig();
 
@@ -21,6 +22,7 @@ const mapStatus = ref<MapStatus>('loading');
 const gpsStatus = ref<GpsStatus>('idle');
 const gpsMessage = ref('');
 const networkOnline = ref(typeof navigator !== 'undefined' ? navigator.onLine : true);
+const poiResults = ref<PoiMapResults | null>(null);
 
 export function useMapState() {
   return {
@@ -31,6 +33,7 @@ export function useMapState() {
     gpsStatus,
     gpsMessage,
     networkOnline,
+    poiResults,
     setViewport(next: MapViewportState) {
       viewport.value = next;
     },
@@ -49,6 +52,18 @@ export function useMapState() {
     },
     setNetworkOnline(online: boolean) {
       networkOnline.value = online;
+    },
+    setPoiResults(pois: readonly NearbyPoi[], origin: MapCoords | null) {
+      poiResults.value =
+        pois.length > 0
+          ? {
+              pois: pois.map(poi => ({ ...poi })),
+              origin: origin ? { ...origin } : null,
+            }
+          : null;
+    },
+    clearPoiResults() {
+      poiResults.value = null;
     },
   };
 }

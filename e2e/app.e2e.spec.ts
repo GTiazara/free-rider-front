@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test';
+import { installMapAssetsCache } from './map-assets-cache';
 
 const MUSIC_FIXTURES_DIR = resolve(process.cwd(), 'e2e/fixtures');
 const MUSIC_BALADE = resolve(MUSIC_FIXTURES_DIR, 'balade.wav');
@@ -7,6 +8,10 @@ const MUSIC_TRAVERSEE = resolve(MUSIC_FIXTURES_DIR, 'traversee.wav');
 const MUSIC_CORROMPU = resolve(MUSIC_FIXTURES_DIR, 'corrompu.wav');
 const MUSIC_NOTES = resolve(MUSIC_FIXTURES_DIR, 'notes.txt');
 const MUSIC_LONG = resolve(MUSIC_FIXTURES_DIR, 'long.wav');
+
+test.beforeEach(async ({ page }) => {
+  await installMapAssetsCache(page);
+});
 
 interface Rect {
   x: number;
@@ -47,6 +52,85 @@ function assertRectInsideViewport(page: Page, rect: Rect, label: string) {
 async function assertInsideViewport(page: Page, locator: Locator, label: string) {
   assertRectInsideViewport(page, await getRect(locator), label);
 }
+
+async function assertNoHorizontalOverflow(page: Page, locator: Locator, label: string) {
+  const vp = page.viewportSize()!;
+  const rect = await getRect(locator);
+  expect(rect.x, `${label} x >= 0`).toBeGreaterThanOrEqual(-1);
+  expect(rect.right, `${label} right <= viewport`).toBeLessThanOrEqual(vp.width + 1);
+  const internalOverflow = await locator.evaluate(el => el.scrollWidth - el.clientWidth);
+  expect(internalOverflow, `${label} sans débordement interne`).toBeLessThanOrEqual(1);
+}
+
+interface MockStation {
+  id: string;
+  label: string;
+  subtitle: string | null;
+  lat: number;
+  lon: number;
+  type: string;
+}
+
+async function mockStationGeocoding(
+  page: Page,
+  results: MockStation[],
+): Promise<URL[]> {
+  const requests: URL[] = [];
+  await page.route('**/api/geocoding/search**', route => {
+    requests.push(new URL(route.request().url()));
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ results }),
+    });
+  });
+  return requests;
+}
+
+const LYON_POSITION = { lat: 45.764, lon: 4.8357 };
+
+const EXPLORE_STATIONS: MockStation[] = [
+  {
+    id: 'photon:N:100',
+    label: 'Station service du Parc',
+    subtitle: 'Lyon, France',
+    lat: 45.7642,
+    lon: 4.8359,
+    type: 'fuel',
+  },
+  {
+    id: 'photon:N:200',
+    label: 'Station service Total Access',
+    subtitle: '10 Avenue Jean Jaurès, Lyon, France',
+    lat: 45.7505,
+    lon: 4.8505,
+    type: 'house',
+  },
+  {
+    id: 'photon:W:200',
+    label: 'Station service Total Access',
+    subtitle: '10 Avenue Jean Jaurès, Lyon, France',
+    lat: 45.7505,
+    lon: 4.8505,
+    type: 'gas',
+  },
+  {
+    id: 'photon:N:300',
+    label: 'Boulangerie Martin',
+    subtitle: 'Lyon, France',
+    lat: 45.7641,
+    lon: 4.8358,
+    type: 'house',
+  },
+  {
+    id: 'photon:N:400',
+    label: 'Station service E. Leclerc',
+    subtitle: 'Villefranche-sur-Saône, France',
+    lat: 45.89,
+    lon: 4.72,
+    type: 'house',
+  },
+];
 
 async function mockEmptyGeocoding(page: Page) {
   await page.route('**/api/geocoding/search**', route =>
@@ -832,8 +916,8 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await expect(dock).toBeVisible();
     await expect(tabBar).toBeVisible();
     await expect(visibleVersion).toBeVisible();
-    await expect(visibleVersion).toContainText('v0.4.1');
-    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.4.1');
+    await expect(visibleVersion).toContainText('v0.5.0');
+    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.5.0');
     await expect(hiddenVersion).toBeHidden();
     await assertInsideViewport(page, visibleVersion, 'Version de l’application');
 
@@ -1410,7 +1494,9 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await page.route('**/api/routing/route**', async route => {
       attempt += 1;
       if (attempt === 1) {
-        await new Promise(resolve => setTimeout(resolve, 700));
+        // Délai suffisant pour observer l'état de chargement même sous charge
+        // (plusieurs workers Playwright).
+        await new Promise(resolve => setTimeout(resolve, 2000));
         return route.fulfill({
           status: 502,
           contentType: 'application/json',
@@ -3055,19 +3141,28 @@ test.describe('LogPoseMap 0.4.0 — Lecteur de musique local', () => {
       'aria-label',
       'Mettre en pause',
     );
+    // Mettre en pause avant de positionner la lecture à 3 s : la position
+    // enregistrée reste ainsi exactement à 3 s, sans dérive liée à la latence
+    // du clic de pause pendant la lecture.
+    await page.locator('.music-ctrl-btn--play').click();
+    await expect(page.locator('.music-ctrl-btn--play')).toHaveAttribute('aria-label', 'Lire');
     await page.locator('.music-seek').evaluate((element: HTMLInputElement) => {
       element.value = '3';
       element.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await page.locator('.music-ctrl-btn--play').click();
-    await expect(page.locator('.music-ctrl-btn--play')).toHaveAttribute('aria-label', 'Lire');
-    await page.locator('.music-close-btn').click();
-    await expect(page.locator('.mini-player-title')).toHaveText('Balade nocturne');
     await expect
       .poll(() =>
         page.evaluate(() => window.localStorage.getItem('logposemap.music.session.v1')),
       )
       .not.toBeNull();
+    const savedPosition = await page.evaluate(() => {
+      const raw = window.localStorage.getItem('logposemap.music.session.v1');
+      return raw ? (JSON.parse(raw) as { state?: { positionSeconds?: number } }).state?.positionSeconds : null;
+    });
+    expect(savedPosition).toBeGreaterThanOrEqual(2.9);
+    expect(savedPosition).toBeLessThanOrEqual(3.1);
+    await page.locator('.music-close-btn').click();
+    await expect(page.locator('.mini-player-title')).toHaveText('Balade nocturne');
 
     await page.reload();
     const mini = page.locator('.mini-player');
@@ -3312,6 +3407,303 @@ test.describe('LogPoseMap 0.4.0 — Lecteur de musique local', () => {
     expect(postReloadOverflow.document).toBeLessThanOrEqual(1);
     expect(postReloadOverflow.scroll).toBeLessThanOrEqual(1);
     await expect(page.locator('.music-empty')).toHaveCount(0);
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('recherche les stations-service autour du GPS, affiche les repères sur la carte, filtre par rayon et texte puis propose l’itinéraire', async ({ page }, testInfo) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+    await page.addInitScript(position => {
+      Object.defineProperty(navigator, 'geolocation', {
+        configurable: true,
+        value: {
+          getCurrentPosition: (ok: PositionCallback) => {
+            ok({
+              coords: { latitude: position.lat, longitude: position.lon, accuracy: 12 },
+            } as GeolocationPosition);
+          },
+        },
+      });
+    }, LYON_POSITION);
+
+    const requests = await mockStationGeocoding(page, EXPLORE_STATIONS);
+    await mockRoutingSuccess(page);
+
+    await page.goto('/tabs/explorer');
+    await expect(page.getByRole('heading', { name: 'Explorer les lieux' })).toBeVisible();
+    const chip = page.locator('.category-chip');
+    await expect(chip).toContainText('Stations-service');
+    await expect(chip).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'Utiliser ma position' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Autour de la carte' })).toBeVisible();
+    expect(requests, 'aucune requête sans action explicite').toHaveLength(0);
+    await expect(page.locator('.fr-poi-marker')).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Utiliser ma position' }).click();
+
+    // Les résultats sont publiés comme repères et la carte s’ouvre directement.
+    await expect(page).toHaveURL(/\/tabs\/carte$/);
+    const markers = page.locator('.fr-poi-marker');
+    const nearMarker = page.locator('.fr-poi-marker[data-poi-id="photon:N:100"]');
+    const midMarker = page.locator('.fr-poi-marker[data-poi-id="photon:N:200"]');
+    const poiBanner = page.locator('.poi-results-banner');
+    await expect(markers).toHaveCount(2);
+    await expect(nearMarker).toBeVisible();
+    await expect(midMarker).toBeVisible();
+    await expect(nearMarker).toHaveAttribute(
+      'aria-label',
+      'Station service du Parc, à 27 m. Préparer l’itinéraire',
+    );
+    await expect(midMarker).toHaveAttribute(
+      'aria-label',
+      'Station service Total Access, à 1,9 km. Préparer l’itinéraire',
+    );
+    await expect(nearMarker).toHaveAttribute('aria-pressed', 'false');
+    await expect(poiBanner).toBeVisible();
+    await expect(poiBanner).toContainText('2 stations-service trouvées');
+    expect(requests).toHaveLength(1);
+    expect(requests[0].searchParams.get('q')).toBe('station service');
+    expect(requests[0].searchParams.get('limit')).toBe('10');
+    expect(requests[0].searchParams.get('lang')).toBe('fr');
+    expect(requests[0].searchParams.get('lat')).toBe('45.764');
+    expect(requests[0].searchParams.get('lon')).toBe('4.8357');
+    await expect(page.locator('.origin-badge')).toContainText('Autour de ma position');
+
+    // Laisser la transition d’onglet Ionic et le cadrage de la carte se stabiliser.
+    await expect
+      .poll(async () => (await getRect(poiBanner)).right, { timeout: 5000 })
+      .toBeLessThanOrEqual((page.viewportSize()?.width ?? 0) + 1);
+    await expect(page.locator('.map-stage')).toHaveAttribute('data-poi-fitted', 'true');
+    await page.waitForTimeout(900);
+    const nearRect = await getRect(nearMarker);
+    const midRect = await getRect(midMarker);
+    expect(Math.hypot(nearRect.x - midRect.x, nearRect.y - midRect.y)).toBeGreaterThan(20);
+    await assertInsideViewport(page, nearMarker, 'Repère station proche');
+    await assertInsideViewport(page, midMarker, 'Repère station éloignée');
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow, 'aucun scroll horizontal').toBeLessThanOrEqual(1);
+    await assertNoHorizontalOverflow(page, poiBanner, 'Bandeau stations-service');
+    await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-explore-results.png` });
+
+    // Un clic sur un repère sélectionne la station et propose l’itinéraire.
+    await nearMarker.click();
+    const nearSheet = page.locator('.place-sheet');
+    await expect(nearSheet).toBeVisible();
+    await expect(nearSheet).toContainText('Station service du Parc');
+    await expect(nearSheet).toContainText('Lyon, France');
+    await expect(nearSheet).toContainText('Station-service');
+    await expect(nearMarker).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.route-planner')).toHaveCount(0);
+    await nearSheet.getByRole('button', { name: 'Retirer le repère' }).click();
+    await expect(page.locator('.place-sheet')).toHaveCount(0);
+    await expect(nearMarker).toHaveAttribute('aria-pressed', 'false');
+
+    // Changer de rayon filtre côté client sans nouvelle requête réseau.
+    await page.locator('ion-tab-button', { hasText: 'Explorer' }).click();
+    await expect(page.getByRole('heading', { name: 'Explorer les lieux' })).toBeVisible();
+    await expect(page.locator('.explore-count')).toHaveText('2 stations-service trouvées');
+    await page.locator('#explore-radius-select').selectOption('20');
+    await expect(page.locator('.explore-count')).toHaveText('3 stations-service trouvées');
+    expect(requests, 'rayon sans requête réseau').toHaveLength(1);
+    await page.getByRole('button', { name: 'Afficher sur la carte' }).click();
+    await expect(page).toHaveURL(/\/tabs\/carte$/);
+    await expect(markers).toHaveCount(3);
+    const farMarker = page.locator('.fr-poi-marker[data-poi-id="photon:N:400"]');
+    await expect(farMarker).toBeVisible();
+    await expect(poiBanner).toContainText('3 stations-service trouvées');
+
+    // La recherche texte relance après anti-rebond puis revient sur la carte.
+    await page.locator('ion-tab-button', { hasText: 'Explorer' }).click();
+    await expect(page.locator('#explore-search-input')).toBeVisible();
+    await page.locator('#explore-search-input').fill('leclerc');
+    await expect.poll(() => requests.length).toBe(2);
+    expect(requests[1].searchParams.get('q')).toBe('station service leclerc');
+    await expect(page).toHaveURL(/\/tabs\/carte$/);
+    await expect(markers).toHaveCount(1);
+    await expect(farMarker).toBeVisible();
+    await expect(farMarker).toHaveAttribute('aria-pressed', 'false');
+    await expect(poiBanner).toContainText('1 station-service trouvée');
+
+    await farMarker.click();
+    const selectionSheet = page.locator('.place-sheet');
+    await expect(selectionSheet).toBeVisible();
+    await expect(selectionSheet).toContainText('Station service E. Leclerc');
+    await expect(farMarker).toHaveAttribute('aria-pressed', 'true');
+    await selectionSheet.getByRole('button', { name: 'Calculer l’itinéraire' }).click();
+    const planner = page.locator('.route-planner');
+    await expect(planner).toBeVisible();
+    await expect(planner).toContainText('Station service E. Leclerc');
+    // Laisser la transition d’onglet Ionic se terminer avant de mesurer les overlays.
+    await expect
+      .poll(async () => (await getRect(planner)).right, { timeout: 5000 })
+      .toBeLessThanOrEqual((page.viewportSize()?.width ?? 0) + 1);
+    await assertRouteOverlays(page, testInfo);
+    await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-explore-route.png` });
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('refuse le GPS dans Explorer, propose le repli autour de la carte et sélectionne une station au nom long sur la carte', async ({ page }, testInfo) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'geolocation', {
+        configurable: true,
+        value: {
+          getCurrentPosition: (_ok: PositionCallback, err: PositionErrorCallback) => {
+            err({ code: 1, message: 'User denied Geolocation' } as GeolocationPositionError);
+          },
+        },
+      });
+    });
+
+    const longStation: MockStation = {
+      id: 'photon:N:500',
+      label:
+        'Station-service Intermarché Supercalifragilisticexpialidocious SansAucunEspace',
+      subtitle: '12 boulevard de la Longue Adresse, Lyon, France',
+      lat: 45.775,
+      lon: 4.845,
+      type: 'house',
+    };
+    const requests = await mockStationGeocoding(page, [longStation, ...EXPLORE_STATIONS.slice(0, 2)]);
+
+    await page.goto('/tabs/explorer');
+    await page.getByRole('button', { name: 'Utiliser ma position' }).click();
+
+    const warning = page.locator('.explore-gps-warning');
+    await expect(warning).toBeVisible();
+    await expect(warning).toContainText('Autorisation de localisation refusée');
+    await expect(page.locator('.fr-poi-marker')).toHaveCount(0);
+    expect(requests, 'aucune requête après refus GPS').toHaveLength(0);
+    await expect(page).toHaveURL(/\/tabs\/explorer$/);
+
+    await page.getByRole('button', { name: 'Autour de la carte' }).click();
+    await expect(page).toHaveURL(/\/tabs\/carte$/);
+    const markers = page.locator('.fr-poi-marker');
+    await expect(markers).toHaveCount(3);
+    const longMarker = page.locator('.fr-poi-marker[data-poi-id="photon:N:500"]');
+    await expect(longMarker).toBeVisible();
+    await expect(longMarker).toHaveAttribute(
+      'aria-label',
+      /Station-service Intermarché Supercalifragilisticexpialidocious SansAucunEspace, à /,
+    );
+    const poiBanner = page.locator('.poi-results-banner');
+    await expect(poiBanner).toContainText('3 stations-service trouvées');
+    expect(requests).toHaveLength(1);
+    expect(requests[0].searchParams.get('lat')).toBe('45.764');
+    expect(requests[0].searchParams.get('lon')).toBe('4.8357');
+    await expect(page.locator('.origin-badge')).toContainText('Autour du centre de la carte');
+    await expect(page.locator('.explore-gps-warning')).toHaveCount(0);
+
+    await expect
+      .poll(async () => (await getRect(poiBanner)).right, { timeout: 5000 })
+      .toBeLessThanOrEqual((page.viewportSize()?.width ?? 0) + 1);
+    await expect(page.locator('.map-stage')).toHaveAttribute('data-poi-fitted', 'true');
+    await page.waitForTimeout(900);
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow, 'aucun scroll horizontal avec un nom long').toBeLessThanOrEqual(1);
+    await assertNoHorizontalOverflow(page, poiBanner, 'Bandeau stations-service');
+
+    await longMarker.click();
+    const sheet = page.locator('.place-sheet');
+    await expect(sheet).toBeVisible();
+    await expect(sheet).toContainText(
+      'Station-service Intermarché Supercalifragilisticexpialidocious SansAucunEspace',
+    );
+    await expect(sheet).toContainText('12 boulevard de la Longue Adresse');
+    await expect(longMarker).toHaveAttribute('aria-pressed', 'true');
+    await assertInsideViewport(page, sheet, 'Fiche station-service nom long');
+    await assertNoHorizontalOverflow(page, sheet, 'Fiche station-service nom long');
+    await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-explore-selection.png` });
+
+    await poiBanner.getByRole('button', { name: 'Effacer les stations-service affichées sur la carte' }).click();
+    await expect(page.locator('.fr-poi-marker')).toHaveCount(0);
+    await expect(poiBanner).toHaveCount(0);
+    await expect(page.locator('.place-sheet')).toHaveCount(0);
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('affiche l’erreur de recherche dans Explorer, réessaie, gère le vide et le mode hors ligne', async ({ page }, testInfo) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+    await page.addInitScript(position => {
+      Object.defineProperty(navigator, 'geolocation', {
+        configurable: true,
+        value: {
+          getCurrentPosition: (ok: PositionCallback) => {
+            ok({
+              coords: { latitude: position.lat, longitude: position.lon, accuracy: 12 },
+            } as GeolocationPosition);
+          },
+        },
+      });
+    }, LYON_POSITION);
+
+    const requests: URL[] = [];
+    let attempt = 0;
+    await page.route('**/api/geocoding/search**', route => {
+      requests.push(new URL(route.request().url()));
+      attempt += 1;
+      if (attempt === 1) {
+        return route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ message: 'Service indisponible' }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ results: [] }),
+      });
+    });
+
+    await page.goto('/tabs/explorer');
+    await page.getByRole('button', { name: 'Utiliser ma position' }).click();
+
+    const error = page.locator('.explore-error');
+    await expect(error).toBeVisible();
+    await expect(error).toContainText(
+      'Le service de recherche de lieux est temporairement indisponible.',
+    );
+    await assertInsideViewport(page, error, 'Erreur de recherche');
+    await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-explore-error.png` });
+
+    await error.getByRole('button', { name: 'Réessayer' }).click();
+    const empty = page.locator('.explore-empty');
+    await expect(empty).toBeVisible();
+    await expect(empty).toContainText('Aucune station-service trouvée dans un rayon de 10 km.');
+    await assertInsideViewport(page, empty, 'État vide');
+    await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-explore-empty.png` });
+
+    await empty.getByRole('button', { name: 'Élargir à 50 km' }).click();
+    await expect(empty).toContainText('Aucune station-service trouvée dans un rayon de 50 km.');
+    await expect(page.locator('#explore-radius-select')).toHaveValue('50');
+
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+      window.dispatchEvent(new Event('offline'));
+    });
+    const offline = page.locator('.explore-offline');
+    await expect(offline).toBeVisible();
+    await expect(offline).toContainText('la recherche de stations-service est indisponible');
+    await expect(page.locator('#explore-search-input')).toBeEnabled();
+    await expect(page.locator('#explore-radius-select')).toBeEnabled();
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow, 'aucun scroll horizontal hors ligne').toBeLessThanOrEqual(1);
+
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect(offline).toHaveCount(0);
+    expect(requests.length).toBeGreaterThanOrEqual(2);
     expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
   });
 });

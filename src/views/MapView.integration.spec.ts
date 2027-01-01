@@ -31,6 +31,7 @@ const mockZoomOut = vi.fn();
 const mockResetNorth = vi.fn();
 const mockReloadStyle = vi.fn();
 const mockResize = vi.fn();
+const mockFitPoiResults = vi.fn(() => true);
 const mockRecenterNavigation = vi.fn();
 
 const mockSearch = vi.fn();
@@ -61,8 +62,15 @@ vi.mock('@/components/map/MapCanvas.vue', () => ({
       'navigationHeading',
       'navigationSpeedMetersPerSecond',
       'navigationPadding',
+      'poiResults',
     ],
-    emits: ['statusChange', 'viewportChange', 'bearingChange', 'navigationFollowChange'],
+    emits: [
+      'statusChange',
+      'viewportChange',
+      'bearingChange',
+      'navigationFollowChange',
+      'poiSelect',
+    ],
     template: '<div class="stub-map-canvas" />',
     setup(_props: unknown, { expose }: { expose: (exposed: Record<string, unknown>) => void }) {
       expose({
@@ -72,6 +80,7 @@ vi.mock('@/components/map/MapCanvas.vue', () => ({
         resetNorth: mockResetNorth,
         reloadStyle: mockReloadStyle,
         resize: mockResize,
+        fitPoiResults: mockFitPoiResults,
         recenterNavigation: mockRecenterNavigation,
       });
     },
@@ -250,6 +259,8 @@ describe('MapView (intégration)', () => {
     state.setNetworkOnline(true);
     state.setSelectedPlace(null);
     state.setUserLocation(null);
+    state.clearPoiResults();
+    mockFitPoiResults.mockReturnValue(true);
     mockWatchPosition.mockImplementation(() => ({ remove: mockWatchRemove }));
   });
 
@@ -925,6 +936,103 @@ describe('MapView (intégration)', () => {
     expect(readSpeed()).toBeGreaterThan(30);
     expect(readSpeed()).toBeLessThanOrEqual(50);
 
+    wrapper.unmount();
+  });
+
+  it('affiche les stations-service comme repères, sélectionne un repère puis propose l’itinéraire', async () => {
+    const state = useMapState();
+    const origin = { lat: 45.764, lon: 4.8357 };
+    const parc = {
+      id: 'photon:N:100',
+      name: 'Station service du Parc',
+      subtitle: 'Lyon, France',
+      lat: 45.7642,
+      lon: 4.8359,
+      type: 'fuel',
+      category: 'fuel' as const,
+      distanceMeters: 27,
+      place: {
+        id: 'photon:N:100',
+        label: 'Station service du Parc',
+        subtitle: 'Lyon, France',
+        lat: 45.7642,
+        lon: 4.8359,
+        type: 'fuel',
+      },
+    };
+    const total = {
+      id: 'photon:N:200',
+      name: 'Station service Total Access',
+      subtitle: '10 Avenue Jean Jaurès, Lyon, France',
+      lat: 45.7505,
+      lon: 4.8505,
+      type: 'house',
+      category: 'fuel' as const,
+      distanceMeters: 1900,
+      place: {
+        id: 'photon:N:200',
+        label: 'Station service Total Access',
+        subtitle: '10 Avenue Jean Jaurès, Lyon, France',
+        lat: 45.7505,
+        lon: 4.8505,
+        type: 'house',
+      },
+    };
+    mockCalculateRoute.mockResolvedValue([primaryRoute]);
+    state.setPoiResults([parc, total], origin);
+
+    const wrapper = mountMapView();
+    await flushPromises();
+    const mapStub = wrapper.findComponent({ name: 'MapCanvas' });
+
+    expect(mapStub.props('poiResults')).toMatchObject({
+      origin,
+      pois: [
+        expect.objectContaining({ id: parc.id, name: parc.name }),
+        expect.objectContaining({ id: total.id, name: total.name }),
+      ],
+    });
+    expect(mockFitPoiResults).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({ id: parc.id }),
+        expect.objectContaining({ id: total.id }),
+      ],
+      origin,
+      expect.any(Number),
+    );
+    expect(wrapper.find('.poi-results-banner').text()).toContain('2 stations-service trouvées');
+
+    mapStub.vm.$emit('poiSelect', parc);
+    await flushPromises();
+
+    expect(state.selectedPlace.value?.id).toBe(parc.id);
+    expect(mockFlyTo).toHaveBeenCalledWith({ lat: parc.lat, lon: parc.lon }, 15);
+    const sheet = wrapper.find('.place-sheet');
+    expect(sheet.exists()).toBe(true);
+    expect(sheet.text()).toContain(parc.name);
+    expect(sheet.text()).toContain(parc.subtitle);
+    expect(sheet.text()).toContain('Station-service');
+    expect(wrapper.find('.route-planner').exists()).toBe(false);
+
+    await sheet.find('.btn-primary').trigger('click');
+    await flushPromises();
+    const planner = wrapper.find('.route-planner');
+    expect(planner.exists()).toBe(true);
+    expect(planner.text()).toContain(parc.name);
+
+    // De nouveaux résultats sans la station sélectionnée ferment la fiche et l'itinéraire.
+    state.setPoiResults([total], origin);
+    await flushPromises();
+    expect(state.selectedPlace.value).toBeNull();
+    expect(wrapper.find('.place-sheet').exists()).toBe(false);
+    expect(wrapper.find('.route-planner').exists()).toBe(false);
+    expect(wrapper.find('.poi-results-banner').text()).toContain('1 station-service trouvée');
+
+    await wrapper.find('.poi-results-banner .btn').trigger('click');
+    await flushPromises();
+    expect(state.poiResults.value).toBeNull();
+    expect(mapStub.props('poiResults')).toBeNull();
+    expect(wrapper.find('.poi-results-banner').exists()).toBe(false);
     wrapper.unmount();
   });
 

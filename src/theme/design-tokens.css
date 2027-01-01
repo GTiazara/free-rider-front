@@ -333,6 +333,45 @@ button:disabled {
   background: #0f172a;
 }
 
+.fr-poi-marker {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 999px;
+  border: 2.5px solid #ffffff;
+  background: #0d9488;
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.32);
+  cursor: pointer;
+  /* Au-dessus du marqueur utilisateur, qui peut coïncider avec une station proche. */
+  z-index: 2;
+}
+
+.fr-poi-marker-icon {
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.fr-poi-marker:hover {
+  background: #0f766e;
+}
+
+.fr-poi-marker:focus-visible {
+  outline: 3px solid rgba(13, 148, 136, 0.45);
+  outline-offset: 2px;
+  z-index: 4;
+}
+
+.fr-poi-marker--selected {
+  background: #0f766e;
+  border-color: #fde68a;
+  box-shadow: 0 0 0 4px rgba(13, 148, 136, 0.28), 0 6px 16px rgba(15, 23, 42, 0.4);
+  z-index: 3;
+}
+
 /* Ajustements des contrôles natifs MapLibre */
 .maplibregl-ctrl-bottom-left {
   left: 10px;

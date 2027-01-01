@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { IonContent, IonPage, onIonViewDidEnter } from '@ionic/vue';
 import {
   AlertTriangle,
   Compass,
+  Fuel,
   LocateFixed,
   Minus,
   Music2,
@@ -36,6 +37,7 @@ import { createRoutingClient } from '@/services/routing';
 import { createDuckingVoiceGuidance } from '@/services/music/musicDucking';
 import { createVoiceGuidance } from '@/services/voiceGuidance';
 import type { GeocodingPlace, MapCoords, MapStatus, MapViewportState } from '@/types/geo';
+import type { NearbyPoi, PoiMapResults } from '@/types/poi';
 import {
   applicableRouteAvoidOptions,
   isRouteTrafficApplicable,
@@ -138,6 +140,19 @@ const navigationDestinationLabel = computed(
 );
 
 const mapRef = ref<InstanceType<typeof MapCanvas> | null>(null);
+const topHudEl = ref<HTMLElement | null>(null);
+const selectedPoiId = ref<string | null>(null);
+const poiResultsFitted = ref(false);
+let fittedPoiResults: PoiMapResults | null = null;
+let poiFitTimer: ReturnType<typeof setTimeout> | null = null;
+let poiFitAttempts = 0;
+const POI_FIT_MAX_ATTEMPTS = 60;
+const poiResultCountLabel = computed(() => {
+  const count = mapState.poiResults.value?.pois.length ?? 0;
+  return count <= 1
+    ? fr.explore.resultCountOne.replace('{count}', String(count))
+    : fr.explore.resultCountMany.replace('{count}', String(count));
+});
 const placeAnchorEl = ref<HTMLElement | null>(null);
 const placeSheetHeight = ref(0);
 const placeSheetWidth = ref(0);
@@ -277,6 +292,9 @@ const showLoadingPill = computed(
 
 function handleMapStatus(status: MapStatus) {
   mapState.setMapStatus(status);
+  if (status === 'ready') {
+    void nextTick(() => schedulePoiFitRetry(true));
+  }
 }
 
 function handleViewportChange(next: MapViewportState) {
@@ -305,6 +323,7 @@ async function handleLocate() {
 
 function handleSelectPlace(place: GeocodingPlace) {
   routePlanner.close();
+  selectedPoiId.value = null;
   search.selectPlace(place);
   mapState.setSelectedPlace(place);
   mapRef.value?.flyTo({ lat: place.lat, lon: place.lon }, 15);
@@ -312,13 +331,88 @@ function handleSelectPlace(place: GeocodingPlace) {
 
 function handleClearSearch() {
   routePlanner.close();
+  selectedPoiId.value = null;
   search.clear();
   mapState.setSelectedPlace(null);
 }
 
 function handleClosePlaceSheet() {
   routePlanner.close();
+  selectedPoiId.value = null;
   mapState.setSelectedPlace(null);
+}
+
+function handleSelectPoi(poi: NearbyPoi) {
+  search.closeDropdown();
+  routePlanner.close();
+  selectedPoiId.value = poi.id;
+  mapState.setSelectedPlace(poi.place);
+  mapRef.value?.flyTo({ lat: poi.lat, lon: poi.lon }, 15);
+}
+
+function handleClearPoiResults() {
+  if (selectedPoiId.value) {
+    routePlanner.close();
+    mapState.setSelectedPlace(null);
+    selectedPoiId.value = null;
+  }
+  mapState.clearPoiResults();
+}
+
+function cancelPoiFitRetry() {
+  if (poiFitTimer !== null) {
+    clearTimeout(poiFitTimer);
+    poiFitTimer = null;
+  }
+}
+
+function fitPoiResultsIfNeeded(): boolean {
+  const results = mapState.poiResults.value;
+  if (!results || results.pois.length === 0) {
+    fittedPoiResults = null;
+    poiResultsFitted.value = false;
+    return true;
+  }
+  if (fittedPoiResults === results) {
+    poiResultsFitted.value = true;
+    return true;
+  }
+  // Le HUD haut (recherche + bandeaux empilés) peut être plus haut que la marge
+  // par défaut sur mobile : mesurer sa hauteur réelle pour ne pas masquer de repère.
+  const topHudRect = topHudEl.value?.getBoundingClientRect();
+  const topPadding =
+    topHudRect && topHudRect.height > 0
+      ? // Demi-repère (18 px) + respiration sous le bandeau.
+        Math.ceil(topHudRect.bottom + 28)
+      : isWideViewport.value
+        ? 148
+        : 168;
+  const fitted =
+    mapRef.value?.fitPoiResults(results.pois, results.origin, topPadding) ?? false;
+  if (fitted) {
+    fittedPoiResults = results;
+    poiResultsFitted.value = true;
+  }
+  return fitted;
+}
+
+// Pendant une transition d'onglet, la taille du conteneur carte peut être
+// momentanément insuffisante : réessayer jusqu'à obtenir un cadrage valide.
+function schedulePoiFitRetry(resetAttempts = false) {
+  if (resetAttempts) {
+    cancelPoiFitRetry();
+    poiFitAttempts = 0;
+  }
+  if (fitPoiResultsIfNeeded()) {
+    cancelPoiFitRetry();
+    return;
+  }
+  if (poiFitAttempts >= POI_FIT_MAX_ATTEMPTS || poiFitTimer !== null) return;
+  poiFitAttempts += 1;
+  poiFitTimer = setTimeout(() => {
+    poiFitTimer = null;
+    schedulePoiFitRetry();
+  }, 50);
 }
 
 function handleCalculateRoute() {
@@ -407,8 +501,36 @@ function handleOnlineChange() {
   }
 }
 
+watch(
+  () => mapState.poiResults.value,
+  results => {
+    if (!results) {
+      fittedPoiResults = null;
+      poiResultsFitted.value = false;
+      cancelPoiFitRetry();
+    } else if (fittedPoiResults !== results) {
+      poiResultsFitted.value = false;
+    }
+    if (
+      selectedPoiId.value &&
+      (!results || !results.pois.some(poi => poi.id === selectedPoiId.value))
+    ) {
+      routePlanner.close();
+      mapState.setSelectedPlace(null);
+      selectedPoiId.value = null;
+    }
+    if (results) {
+      void nextTick(() => schedulePoiFitRetry(true));
+    }
+  },
+  { flush: 'post' },
+);
+
 onIonViewDidEnter(() => {
-  mapRef.value?.resize();
+  void nextTick(() => {
+    mapRef.value?.resize();
+    schedulePoiFitRetry(true);
+  });
 });
 
 onMounted(() => {
@@ -420,9 +542,11 @@ onMounted(() => {
     navigationFollowing.value = true;
     routePlanner.applyContext(restored.context);
   }
+  void nextTick(() => schedulePoiFitRetry(true));
 });
 
 onBeforeUnmount(() => {
+  cancelPoiFitRetry();
   sheetObserver?.disconnect();
   sheetObserver = null;
   navInstructionObserver?.disconnect();
@@ -445,6 +569,7 @@ onBeforeUnmount(() => {
       <div
         class="map-stage"
         :class="{ 'map-stage--navigating': navigationActive }"
+        :data-poi-fitted="poiResultsFitted ? 'true' : 'false'"
         :style="{
           '--place-sheet-h': `${placeSheetHeight}px`,
           '--nav-panel-h': `${navPanelHeight}px`,
@@ -467,14 +592,16 @@ onBeforeUnmount(() => {
           :navigation-heading="navigation.heading.value"
           :navigation-speed-meters-per-second="navigation.speedMetersPerSecond.value"
           :navigation-padding="navigationPadding"
+          :poi-results="mapState.poiResults.value"
           @status-change="handleMapStatus"
           @viewport-change="handleViewportChange"
           @bearing-change="handleBearingChange"
           @navigation-follow-change="handleNavigationFollowChange"
+          @poi-select="handleSelectPoi"
         />
 
         <!-- Bandeau supérieur flottant : identité compacte + recherche + états séparés -->
-        <header v-if="!navigationActive" class="map-overlay top-hud">
+        <header v-if="!navigationActive" ref="topHudEl" class="map-overlay top-hud">
           <div class="top-row">
             <div class="hud-card brand-pill">
               <span class="brand-mark" aria-hidden="true">
@@ -581,6 +708,31 @@ onBeforeUnmount(() => {
                   @click="mapState.setGpsState('idle')"
                 >
                   <X :size="14" />
+                </button>
+              </div>
+            </Transition>
+
+            <Transition name="hud">
+              <div
+                v-if="
+                  !navigationActive &&
+                  mapState.poiResults.value &&
+                  mapState.poiResults.value.pois.length > 0
+                "
+                class="hud-card poi-results-banner banner-item"
+                role="status"
+                aria-live="polite"
+              >
+                <Fuel :size="16" aria-hidden="true" />
+                <span class="banner-text">{{ poiResultCountLabel }}</span>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  :aria-label="fr.explore.clearResultsAriaLabel"
+                  @click="handleClearPoiResults"
+                >
+                  <X :size="13" aria-hidden="true" />
+                  <span>{{ fr.explore.clearResults }}</span>
                 </button>
               </div>
             </Transition>
@@ -921,6 +1073,21 @@ onBeforeUnmount(() => {
 .banner-text {
   flex: 1;
   min-width: 0;
+}
+
+.poi-results-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.poi-results-banner .btn {
+  flex-shrink: 0;
 }
 
 .map-dock {

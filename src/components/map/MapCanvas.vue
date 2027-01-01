@@ -4,7 +4,9 @@ import maplibregl from 'maplibre-gl';
 import type { GeoJSON } from 'geojson';
 import { fr } from '@/i18n/fr';
 import type { GeocodingPlace, MapCoords, MapStatus, MapViewportState } from '@/types/geo';
+import type { NearbyPoi, PoiMapResults } from '@/types/poi';
 import type { RouteOption, RouteOriginMode } from '@/types/routing';
+import { formatDistance } from '@/utils/formatters';
 import { haversineDistanceMeters, normalizeBearing } from '@/utils/navigation';
 import {
   computeNavigationCameraPadding,
@@ -47,6 +49,7 @@ const props = withDefaults(
       bottom?: number;
       left?: number;
     } | null;
+    poiResults?: PoiMapResults | null;
   }>(),
   {
     routes: () => [],
@@ -61,6 +64,7 @@ const props = withDefaults(
     navigationZoom: 17,
     navigationPitch: 52,
     navigationPadding: null,
+    poiResults: null,
   },
 );
 
@@ -69,6 +73,7 @@ const emit = defineEmits<{
   (e: 'viewportChange', viewport: MapViewportState): void;
   (e: 'bearingChange', bearing: number): void;
   (e: 'navigationFollowChange', following: boolean): void;
+  (e: 'poiSelect', poi: NearbyPoi): void;
 }>();
 
 const container = ref<HTMLDivElement | null>(null);
@@ -76,6 +81,7 @@ let map: maplibregl.Map | null = null;
 let userMarker: maplibregl.Marker | null = null;
 let destinationMarker: maplibregl.Marker | null = null;
 let routeOriginMarker: maplibregl.Marker | null = null;
+let poiMarkers: Array<{ marker: maplibregl.Marker; element: HTMLButtonElement; id: string }> = [];
 let resizeObserver: ResizeObserver | null = null;
 let hasLoadedOnce = false;
 let styleReady = false;
@@ -310,9 +316,16 @@ function recenterNavigation() {
   }
 }
 
+function isSelectedPoiPlace(place: GeocodingPlace | null): boolean {
+  if (!place) return false;
+  return Boolean(props.poiResults?.pois.some(poi => poi.id === place.id));
+}
+
 function updateDestinationMarker(place: GeocodingPlace | null) {
   if (!map) return;
-  if (!place) {
+  // Un repère de station-service sélectionné est déjà mis en évidence par sa
+  // classe dédiée : on évite de superposer le marqueur de destination générique.
+  if (!place || isSelectedPoiPlace(place)) {
     destinationMarker?.remove();
     destinationMarker = null;
     return;
@@ -328,6 +341,130 @@ function updateDestinationMarker(place: GeocodingPlace | null) {
     destinationMarker.getElement().setAttribute('aria-label', place.label);
     destinationMarker.setLngLat([place.lon, place.lat]);
   }
+}
+
+function createPoiMarkerElement(poi: NearbyPoi): HTMLButtonElement {
+  const el = document.createElement('button');
+  el.type = 'button';
+  el.className = 'fr-poi-marker';
+  el.dataset.poiId = poi.id;
+  el.title = poi.name;
+  el.setAttribute(
+    'aria-label',
+    fr.explore.markerAriaLabel
+      .replace('{name}', poi.name)
+      .replace('{distance}', formatDistance(poi.distanceMeters)),
+  );
+  el.setAttribute('aria-pressed', 'false');
+
+  const icon = document.createElement('span');
+  icon.className = 'fr-poi-marker-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.innerHTML =
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 22h12"/><path d="M4 9h10"/><path d="M14 22V4a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v18"/><path d="M14 13h2a2 2 0 0 1 2 2v2a2 2 0 0 0 4 0V9.83a2 2 0 0 0-.59-1.42L18 5"/></svg>';
+  el.appendChild(icon);
+
+  el.addEventListener('click', event => {
+    event.stopPropagation();
+    emit('poiSelect', poi);
+  });
+  return el;
+}
+
+function clearPoiMarkers() {
+  for (const entry of poiMarkers) {
+    entry.marker.remove();
+  }
+  poiMarkers = [];
+}
+
+function syncSelectedPoiMarker() {
+  const selectedId = props.selectedPlace?.id ?? null;
+  for (const entry of poiMarkers) {
+    const selected = entry.id === selectedId;
+    entry.element.classList.toggle('fr-poi-marker--selected', selected);
+    entry.element.setAttribute('aria-pressed', String(selected));
+  }
+}
+
+function syncPoiMarkers() {
+  clearPoiMarkers();
+  if (!map || props.navigationActive) return;
+
+  for (const poi of props.poiResults?.pois ?? []) {
+    if (!Number.isFinite(poi.lat) || !Number.isFinite(poi.lon)) continue;
+    const element = createPoiMarkerElement(poi);
+    const marker = new maplibregl.Marker({ element, anchor: 'center' })
+      .setLngLat([poi.lon, poi.lat])
+      .addTo(map);
+    poiMarkers.push({ marker, element, id: poi.id });
+  }
+  syncSelectedPoiMarker();
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+function fitPoiResults(
+  pois: readonly NearbyPoi[],
+  origin: MapCoords | null,
+  topPaddingOverride?: number,
+): boolean {
+  // Le cadrage carte ne dépend pas du chargement du style externe : en cas
+  // d'indisponibilité des tuiles, les repères restent cadrés et cliquables.
+  if (!map || props.navigationActive || pois.length === 0) return false;
+  map.resize();
+  const container = map.getContainer();
+  const width = container.clientWidth;
+  const height = container.clientHeight;
+  const isWide = width >= 768;
+  const topPadding =
+    topPaddingOverride && topPaddingOverride > 0
+      ? Math.round(topPaddingOverride)
+      : isWide
+        ? 148
+        : 168;
+  const bottomPadding = isWide
+    ? 148
+    : Math.min(236, Math.max(172, Math.round(height * 0.3)));
+  // La barre d'outils verticale occupe le bord gauche sur grand écran et le bord
+  // droit sur mobile : réserver la marge correspondante pour ne pas masquer un repère.
+  const leftPadding = isWide ? 86 : 36;
+  const rightPadding = isWide ? 72 : 86;
+  // Pendant une transition d'onglet Ionic, le conteneur peut avoir une taille
+  // transitoire trop petite : ne pas figer un cadrage erroné, réessayer à l'entrée.
+  if (width < leftPadding + rightPadding + 80) return false;
+  if (height < topPadding + bottomPadding + 80) return false;
+
+  const bounds = new maplibregl.LngLatBounds();
+  let pointCount = 0;
+  for (const poi of pois) {
+    if (!Number.isFinite(poi.lat) || !Number.isFinite(poi.lon)) continue;
+    bounds.extend([poi.lon, poi.lat]);
+    pointCount += 1;
+  }
+  if (origin && Number.isFinite(origin.lat) && Number.isFinite(origin.lon)) {
+    bounds.extend([origin.lon, origin.lat]);
+    pointCount += 1;
+  }
+  if (pointCount === 0) return false;
+
+  map.fitBounds(bounds, {
+    padding: {
+      top: topPadding,
+      bottom: bottomPadding,
+      left: leftPadding,
+      right: rightPadding,
+    },
+    maxZoom: 14,
+    duration: prefersReducedMotion() ? 0 : 600,
+  });
+  return true;
 }
 
 function selectedRouteStart(): MapCoords | null {
@@ -539,6 +676,7 @@ defineExpose({
   reloadStyle,
   resize,
   fitRouteBounds,
+  fitPoiResults,
   recenterNavigation,
 });
 
@@ -557,6 +695,7 @@ onMounted(() => {
   });
 
   map.addControl(new maplibregl.ScaleControl({ maxWidth: 96, unit: 'metric' }), 'bottom-left');
+  syncPoiMarkers();
 
   // Force MapLibre à suivre la taille réelle du conteneur Ionic (évite le canvas tronqué au démarrage)
   requestAnimationFrame(() => {
@@ -724,7 +863,17 @@ watch(
 );
 watch(
   () => props.selectedPlace,
-  place => updateDestinationMarker(place),
+  place => {
+    updateDestinationMarker(place);
+    syncSelectedPoiMarker();
+  },
+);
+watch(
+  () => [props.poiResults, props.navigationActive] as const,
+  () => {
+    syncPoiMarkers();
+    updateDestinationMarker(props.selectedPlace);
+  },
 );
 watch(
   () => [props.routes, props.routePaddingBottom, props.routePaddingRight] as const,
@@ -757,6 +906,7 @@ onBeforeUnmount(() => {
   cancelPoseAnimation();
   resizeObserver?.disconnect();
   resizeObserver = null;
+  clearPoiMarkers();
   userMarker?.remove();
   destinationMarker?.remove();
   routeOriginMarker?.remove();

@@ -1,4 +1,16 @@
+import { availableParallelism } from 'node:os';
 import { defineConfig, devices } from '@playwright/test';
+
+// Les tests sont indépendants (contexte navigateur et mocks propres à chacun),
+// mais les scènes MapLibre/WebGL saturent vite le CPU/GPU : au-delà de 2
+// workers parallèles, les tests temps réel deviennent lents et instables
+// (mesuré : 7 workers → 35 échecs et ~16 min sur 8 cœurs logiques).
+const detectedWorkers = Math.min(2, Math.max(1, availableParallelism() - 1));
+const configuredWorkers = Number(process.env.E2E_WORKERS);
+const workers =
+  Number.isFinite(configuredWorkers) && configuredWorkers > 0
+    ? Math.floor(configuredWorkers)
+    : detectedWorkers;
 
 export default defineConfig({
   testDir: './e2e',
@@ -6,11 +18,8 @@ export default defineConfig({
   expect: {
     timeout: 10_000,
   },
-  fullyParallel: false,
-  // Un seul worker : les scènes MapLibre/WebGL SwiftShader saturent le CPU
-  // lorsqu'elles tournent en parallèle et rendent les attentes temporelles
-  // (simulation temps réel, animations) non déterministes.
-  workers: 1,
+  fullyParallel: true,
+  workers,
   retries: 0,
   reporter: [['list']],
   use: {
@@ -18,12 +27,10 @@ export default defineConfig({
     channel: 'chrome',
     trace: 'retain-on-failure',
     launchOptions: {
-      args: [
-        '--use-gl=angle',
-        '--use-angle=swiftshader-webgl',
-        '--enable-unsafe-swiftshader',
-        '--ignore-gpu-blocklist',
-      ],
+      // Accélération matérielle quand elle est disponible (D3D11/ANGLE sur
+      // cette machine) : indispensable pour paralléliser les scènes MapLibre.
+      // `--enable-unsafe-swiftshader` garde un repli logiciel si aucun GPU.
+      args: ['--ignore-gpu-blocklist', '--enable-unsafe-swiftshader'],
     },
   },
   projects: [

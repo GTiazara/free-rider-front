@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 import { Check, Copy, MapPin, Navigation, Trash2, X } from 'lucide-vue-next';
+import { DATA_SOURCES } from '@/config/dataSources';
 import { fr } from '@/i18n/fr';
 import type { GeocodingPlace } from '@/types/geo';
 import { formatCoordinates, formatPlaceType } from '@/utils/formatters';
@@ -88,6 +89,23 @@ async function copyCoordinates() {
         <span>{{ fr.placeSheet.clearDestination }}</span>
       </button>
     </footer>
+    <p class="sheet-data-note">
+      {{ fr.placeSheet.dataNoticePrefix
+      }}<a
+        :href="DATA_SOURCES.openStreetMapCopyright.url"
+        target="_blank"
+        rel="noopener noreferrer"
+      >{{ fr.dataSources.openStreetMapContributors }}</a
+      >{{ fr.placeSheet.dataNoticeVia
+      }}<a :href="DATA_SOURCES.photon.url" target="_blank" rel="noopener noreferrer">{{
+        fr.dataSources.photon
+      }}</a
+      >{{ fr.placeSheet.dataNoticeOr
+      }}<a :href="DATA_SOURCES.nominatim.url" target="_blank" rel="noopener noreferrer">{{
+        fr.dataSources.nominatim
+      }}</a
+      >{{ fr.placeSheet.dataNoticeEnd }}
+    </p>
   </section>
 </template>
 
@@ -200,6 +218,19 @@ async function copyCoordinates() {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.sheet-data-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.sheet-data-note a {
+  color: inherit;
+  text-decoration: underline;
 }
 
 @media (max-width: 767px) {

@@ -1,9 +1,10 @@
 # logposemap-front
 
-Frontend mobile-first de **LogPoseMap** (version `0.4.1`) — Vue 3 + TypeScript + Ionic Vue + Capacitor + MapLibre.
+Frontend mobile-first de **LogPoseMap** (version `0.5.0`) — Vue 3 + TypeScript + Ionic Vue + Capacitor + MapLibre.
 
-## Fonctionnalités 0.4.0
+## Fonctionnalités
 
+- **0.5.0 — Exploration des lieux (stations-service)** : l'onglet `Explorer` affiche une page fonctionnelle de recherche de stations-service à proximité. L'origine est choisie sur action explicite : « Utiliser ma position » (consentement GPS explicite via `GeolocationAdapter`, aucune demande au montage) ou « Autour de la carte » (centre courant de la carte, sans GPS). La recherche passe par le client POI `createPoiClient` (`src/services/pois.ts`, contrat `PoiClient`) au-dessus du client de géocodage existant (`q=station service [texte]`, `limit=10`, biais de proximité, `signal`) avec timeout 7 s, 3 tentatives réseau/timeout, cache TTL 300 s single-flight et disjoncteur, sans nouvelle route API (backend `0.3.2` inchangé). La logique pure `src/utils/poiFilters.ts` (`haversineMeters`, `isFuelStationPlace` `fuel`/`gas` avec repli nom/adresse pour les types génériques Photon, `dedupeNearbyPlaces` par identifiant et proximité ≤ 40 m, `filterFuelStations` catégorie/rayon/recherche texte normalisée sans accents et mots génériques ignorés, tri par distance puis libellé) alimente le composable `useNearbyPois` (anti-rebond 300 ms, annulation et numéro de séquence, rayon 5/10/20/50 km avec 10 km par défaut filtré côté client sans requête réseau, états `idle`/`loading`/`results`/`empty`/`error`, `retry`, `resetOrigin`, `dispose`). L'interface présente la catégorie active « Stations-service » (`aria-pressed`), un compteur accessible (`aria-live`), des états chargement/vide (élargir à 50 km, effacer la recherche)/erreur (« Réessayer »)/GPS refusé ou indisponible/hors ligne, sans liste de cartes : les résultats sont publiés dans l'état partagé `useMapState` (`poiResults`, `setPoiResults`, `clearPoiResults`, type `PoiMapResults`) et affichés **directement comme repères-boutons MapLibre** `.fr-poi-marker` (icône carburant, `aria-label` nom + distance, `aria-pressed`, état sélectionné, `z-index` au-dessus du marqueur utilisateur). Dès qu'une requête réseau aboutit, `ExploreView` bascule sur l'onglet `Carte` ; les filtres locaux (rayon, texte) mettent à jour les repères sans quitter `Explorer`, qui conserve un résumé et un bouton « Afficher sur la carte ». Sur la carte, `MapView` affiche un bandeau `.poi-results-banner` (compteur + « Effacer »), cadre les repères via `MapCanvas.fitPoiResults` avec marges mesurées sur le HUD réel et la barre d'outils verticale (gauche desktop / droite mobile), `maxZoom: 14` et respect de `prefers-reduced-motion` ; un clic sur un repère (`poiSelect`) sélectionne le lieu, le recentre et ouvre la fiche `PlaceSummarySheet` (catégorie « Station-service ») avec « Calculer l’itinéraire » (ouvre `RoutePlannerPanel`) et « Retirer le repère » ; changer de résultats ou effacer ferme fiche/itinéraire et retire les repères. Chaînes françaises centralisées `fr.explore` dans `src/i18n/fr.ts`, responsive sans débordement horizontal sur mobile, accessibilité clavier/lecteur d'écran et captures E2E `explore.png`, `explore-results.png`, `explore-selection.png`, `explore-route.png`, `explore-error.png`, `explore-empty.png` inspectées.
 - **0.4.1 — Correctifs d'interface mobile du lecteur de musique** : aucun scroll horizontal sur mobile (document, onglets, mini-lecteur, modale et `.music-scroll`) aux largeurs 320, 360 et 390 px, y compris avec des textes très longs et plusieurs morceaux ; titres, artistes, albums, notices et noms de fichiers passent à la ligne au lieu d'être tronqués ; recherche + tri empilés et actions/contrôles adaptés sans chevauchement ; erreurs d'import regroupées dans un dépliant accessible `<details>`/`<summary>` fermé par défaut avec compteur (« N erreur(s) d’import ») et chevron, détail affiché au clic ou au clavier ; liste des morceaux complète après import et rechargement (tri, piste courante, durée, suppression).
 
 - **Lecteur de musique local** : import multi-fichiers (MP3, M4A/AAC, OGG/Opus, WAV, FLAC selon l'appareil) avec messages d'erreur français par fichier (non pris en charge, vide/corrompu, doublon, stockage), stockage unique des fichiers sur l'appareil (`IndexedDbMusicRepository` sur le web, `CapacitorFilesystemMusicRepository` via `@capacitor/filesystem` sur mobile, repli mémoire silencieux) et aucun envoi réseau du contenu audio.
@@ -49,6 +50,20 @@ Copier `.env.example` vers `.env` :
 - `VITE_ROUTER_MODE` (défaut `history`, `hash` pour GitHub Pages)
 - `API_PROXY_TARGET` (cible du proxy `/api` en développement, défaut `http://localhost:3000`)
 
+## Sources des données et attribution
+
+Les URL et libellés des sources sont centralisés dans `src/config/dataSources.ts` et les attributions sont affichées dans l'interface français centralisée (`fr.dataSources`, `fr.explore`, `fr.placeSheet`, `fr.routing`) :
+
+| Donnée | Origine | Liens | Où c'est affiché |
+| --- | --- | --- | --- |
+| Stations-service et lieux | OpenStreetMap (contributeurs) via Photon (défaut) ou Nominatim | [OpenStreetMap](https://www.openstreetmap.org) · [copyright](https://www.openstreetmap.org/copyright) · [Photon](https://photon.komoot.io) · [Nominatim](https://nominatim.openstreetmap.org) | Note `.explore-data-note` toujours visible dans `Explorer` (OpenStreetMap contributors, Photon, Nominatim, OpenFreeMap, OpenMapTiles) et note `.sheet-data-note` dans la fiche lieu |
+| Fonds de carte | OpenFreeMap (style Liberty) / OpenMapTiles / OpenStreetMap | [OpenFreeMap](https://openfreemap.org) · [OpenMapTiles](https://openmaptiles.org) · [copyright OpenStreetMap](https://www.openstreetmap.org/copyright) | Attribution MapLibre issue du TileJSON OpenFreeMap, visible sur la carte (liens cliquables) ; style configurable par `VITE_MAP_STYLE_URL` |
+| Itinéraires, limitations de vitesse et trafic estimé | Valhalla (données OpenStreetMap) | [Valhalla](https://valhalla1.openstreetmap.de) · [projet Valhalla](https://valhalla.github.io/valhalla/) · [copyright OpenStreetMap](https://www.openstreetmap.org/copyright) | Note `.route-data-note` dans `RoutePlannerPanel` (Valhalla, contributeurs OpenStreetMap) |
+| Position GPS | Appareil (Geolocation navigateur / `@capacitor/geolocation`) | — | Utilisée sur consentement explicite uniquement |
+| Musique | Fichiers importés localement par l'utilisateur | — | Aucune source externe, stockage local sur l'appareil |
+
+Voir aussi le tableau complet dans le [README racine](../README.md#sources-des-données).
+
 ## Commandes
 
 ```bash
@@ -64,6 +79,10 @@ npm run wasm:build
 `npm run wasm:build` n'est nécessaire qu'après modification du crate `wasm/geo-engine` (nécessite la chaîne Rust et la cible `wasm32-unknown-unknown` ; le module généré `src/wasm/geoEngine.generated.ts` est versionné et le repli JS permet de builder sans Rust).
 
 Les tests E2E Playwright nécessitent la stack Docker locale (`docker compose up -d --build` depuis la racine) et s'exécutent contre l'application buildée servie par le conteneur `frontend` sur `http://localhost:8080`.
+
+- Parallélisation : les tests sont exécutés avec `fullyParallel` et **2 workers** par défaut (surchargeable via `E2E_WORKERS`), avec accélération GPU matérielle quand elle est disponible (`--ignore-gpu-blocklist`, repli `--enable-unsafe-swiftshader`). Au-delà de 2 workers, les scènes MapLibre/WebGL saturent le CPU/GPU et rendent les tests instables.
+- Les ressources externes OpenFreeMap (style, glyphes, sprites, tuiles) sont mises en cache localement dans `node_modules/.cache/logposemap-map-assets` via `e2e/map-assets-cache.ts`, ce qui réduit la latence et fiabilise les relances ; les tests qui simulent une panne de tuiles gardent la priorité grâce à leurs routes enregistrées après celles du cache.
+- Suite complète desktop + mobile (72 exécutions) : ~6,5 min sur la machine de référence (4 cœurs / 8 threads) contre ~11 min en séquentiel.
 
 ## Déployer sur GitHub Pages
 

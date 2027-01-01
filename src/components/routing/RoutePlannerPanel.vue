@@ -16,6 +16,7 @@ import {
   TrafficCone,
   X,
 } from 'lucide-vue-next';
+import { DATA_SOURCES } from '@/config/dataSources';
 import { fr } from '@/i18n/fr';
 import {
   ROUTE_AVOID_KEYS_BY_PROFILE,
@@ -302,6 +303,20 @@ function routeTitle(index: number): string {
         </button>
       </div>
     </template>
+
+    <p class="route-data-note">
+      {{ fr.routing.dataNoticePrefix
+      }}<a :href="DATA_SOURCES.valhalla.url" target="_blank" rel="noopener noreferrer">{{
+        fr.dataSources.valhalla
+      }}</a
+      >{{ fr.routing.dataNoticeMiddle
+      }}<a
+        :href="DATA_SOURCES.openStreetMapCopyright.url"
+        target="_blank"
+        rel="noopener noreferrer"
+      >{{ fr.dataSources.openStreetMapContributors }}</a
+      >{{ fr.routing.dataNoticeEnd }}
+    </p>
   </section>
 </template>
 
@@ -508,6 +523,19 @@ function routeTitle(index: number): string {
 .route-actions {
   display: grid;
   gap: 6px;
+}
+
+.route-data-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.route-data-note a {
+  color: inherit;
+  text-decoration: underline;
 }
 
 .route-start-btn,

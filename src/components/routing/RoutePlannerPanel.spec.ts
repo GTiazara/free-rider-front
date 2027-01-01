@@ -1,5 +1,6 @@
 import { mount } from '@vue/test-utils';
 import { describe, expect, it } from 'vitest';
+import { DATA_SOURCES } from '@/config/dataSources';
 import { fr } from '@/i18n/fr';
 import type { RouteDestination, RouteOption } from '@/types/routing';
 import RoutePlannerPanel from './RoutePlannerPanel.vue';
@@ -60,6 +61,12 @@ describe('RoutePlannerPanel', () => {
     expect(wrapper.text()).toContain(fr.routing.idleCenterHint);
     expect(wrapper.find('.route-origin-btn').text()).toContain(fr.routing.originCenter);
     expect(wrapper.text()).not.toContain(fr.routing.originUser);
+    const dataNote = wrapper.find('.route-data-note');
+    expect(dataNote.exists()).toBe(true);
+    expect(dataNote.findAll('a').map(link => link.attributes('href'))).toEqual([
+      DATA_SOURCES.valhalla.url,
+      DATA_SOURCES.openStreetMapCopyright.url,
+    ]);
 
     await wrapper.find(`button[aria-label="${fr.routing.closeAriaLabel}"]`).trigger('click');
     expect(wrapper.emitted('close')).toHaveLength(1);
