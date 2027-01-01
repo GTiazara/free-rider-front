@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { fr } from '@/i18n/fr';
 import { createGeocodingClient, GeocodingApiError } from './geocoding';
 
 describe('createGeocodingClient', () => {
@@ -73,5 +74,60 @@ describe('createGeocodingClient', () => {
     await expect(clientNet.search({ q: 'Lyon' })).rejects.toMatchObject({
       kind: 'network',
     });
+  });
+
+  it('avec timeoutMs, mappe une requête trop lente en erreur timeout client', async () => {
+    vi.useFakeTimers();
+    try {
+      const fakeFetch = vi.fn().mockImplementation(
+        (_url: string, init: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init.signal?.addEventListener('abort', () => {
+              const abortError = new Error('aborted');
+              abortError.name = 'AbortError';
+              reject(abortError);
+            });
+          }),
+      );
+      const client = createGeocodingClient('/api', fakeFetch, { timeoutMs: 40 });
+
+      const promise = client.search({ q: 'Lyon' });
+      const assertion = expect(promise).rejects.toMatchObject({
+        kind: 'timeout',
+        message: fr.search.errorTimeout,
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('avec retry, réessaie le réseau mais pas les réponses 502/504', async () => {
+    const sleep = vi.fn().mockResolvedValue(undefined);
+    const fakeFetch = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ results: [] }),
+      } as Response);
+    const client = createGeocodingClient('/api', fakeFetch, {
+      retry: { attempts: 2, baseDelayMs: 5, jitterRatio: 0, sleep },
+    });
+
+    await expect(client.search({ q: 'Lyon' })).resolves.toEqual([]);
+    expect(fakeFetch).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledTimes(1);
+
+    for (const status of [502, 504]) {
+      const singleFetch = vi.fn().mockResolvedValue({ ok: false, status } as Response);
+      const noRetryClient = createGeocodingClient('/api', singleFetch, {
+        retry: { attempts: 3, baseDelayMs: 5, jitterRatio: 0, sleep },
+      });
+      await expect(noRetryClient.search({ q: 'Lyon' })).rejects.toBeInstanceOf(GeocodingApiError);
+      expect(singleFetch).toHaveBeenCalledTimes(1);
+    }
   });
 });

@@ -216,6 +216,43 @@ describe('createRoutingClient', () => {
     ]);
   });
 
+  it('normalise défensivement les portions de limitation de vitesse (speedLimits)', async () => {
+    const fakeFetch = vi.fn().mockResolvedValue(
+      jsonResponse({
+        routes: [
+          {
+            ...routeFixture,
+            geometry: [
+              { lat: 45.75, lon: 4.83 },
+              { lat: 45.76, lon: 4.84 },
+              { lat: 45.77, lon: 4.85 },
+            ],
+            speedLimits: [
+              { startGeometryIndex: 1, endGeometryIndex: 2, speedLimitKmh: 70.4 },
+              { startGeometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: 30 },
+              { startGeometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: 999 },
+              { startGeometryIndex: 2, endGeometryIndex: 2, speedLimitKmh: 50 },
+              { startGeometryIndex: 'x', endGeometryIndex: 1, speedLimitKmh: 50 },
+              null,
+            ],
+          },
+        ],
+      }),
+    );
+    const client = createRoutingClient('http://localhost:3000', fakeFetch);
+
+    const routes = await client.calculateRoute({
+      from: { lat: 45.764, lon: 4.8357 },
+      to: { lat: 45.75781, lon: 4.83201 },
+      profile: 'car',
+    });
+
+    expect(routes[0].speedLimits).toEqual([
+      { startGeometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: 30 },
+      { startGeometryIndex: 1, endGeometryIndex: 2, speedLimitKmh: 70 },
+    ]);
+  });
+
   it('retombe sur steps: [] quand les étapes ne sont pas un tableau exploitable', async () => {
     const fakeFetch = vi
       .fn()
@@ -368,5 +405,102 @@ describe('createRoutingClient', () => {
       expect(error).toBeInstanceOf(RoutingApiError);
       expect((error as RoutingApiError).kind).toBe('aborted');
     }
+  });
+
+  it('avec timeoutMs, annule la requête et mappe en erreur timeout client', async () => {
+    vi.useFakeTimers();
+    try {
+      const fakeFetch = vi.fn().mockImplementation(
+        (_url: string, init: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init.signal?.addEventListener('abort', () => {
+              const abortError = new Error('aborted');
+              abortError.name = 'AbortError';
+              reject(abortError);
+            });
+          }),
+      );
+      const client = createRoutingClient('http://localhost:3000', fakeFetch, { timeoutMs: 50 });
+
+      const promise = client.calculateRoute({
+        from: { lat: 45.7, lon: 4.8 },
+        to: { lat: 45.8, lon: 4.9 },
+        profile: 'car',
+      });
+      const assertion = expect(promise).rejects.toMatchObject({
+        kind: 'timeout',
+        message: fr.routing.errorTimeout,
+      });
+      await vi.advanceTimersByTimeAsync(60);
+      await assertion;
+      expect((fakeFetch.mock.calls[0][1] as RequestInit).signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('avec retry, réessaie les erreurs réseau puis réussit sans réessayer les réponses HTTP', async () => {
+    const sleep = vi.fn().mockResolvedValue(undefined);
+    const fakeFetch = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(jsonResponse({ routes: [routeFixture] }));
+    const client = createRoutingClient('http://localhost:3000', fakeFetch, {
+      retry: { attempts: 3, baseDelayMs: 10, jitterRatio: 0, sleep },
+    });
+
+    const routes = await client.calculateRoute({
+      from: { lat: 45.7, lon: 4.8 },
+      to: { lat: 45.8, lon: 4.9 },
+      profile: 'car',
+    });
+
+    expect(routes).toHaveLength(1);
+    expect(fakeFetch).toHaveBeenCalledTimes(3);
+    expect(sleep.mock.calls.map(call => call[0])).toEqual([10, 20]);
+
+    for (const status of [502, 504, 422]) {
+      const singleFetch = vi.fn().mockResolvedValue(jsonResponse({}, status));
+      const noRetryClient = createRoutingClient('http://localhost:3000', singleFetch, {
+        retry: { attempts: 3, baseDelayMs: 10, jitterRatio: 0, sleep },
+      });
+      await expect(
+        noRetryClient.calculateRoute({
+          from: { lat: 45.7, lon: 4.8 },
+          to: { lat: 45.8, lon: 4.9 },
+          profile: 'car',
+        }),
+      ).rejects.toBeInstanceOf(RoutingApiError);
+      expect(singleFetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('avec timeout, une annulation externe reste une erreur aborted sans réessai', async () => {
+    const controller = new AbortController();
+    const fakeFetch = vi.fn().mockImplementation(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            const abortError = new Error('aborted');
+            abortError.name = 'AbortError';
+            reject(abortError);
+          });
+        }),
+    );
+    const client = createRoutingClient('http://localhost:3000', fakeFetch, {
+      timeoutMs: 5_000,
+      retry: { attempts: 3, sleep: async () => undefined },
+    });
+
+    const promise = client.calculateRoute({
+      from: { lat: 45.7, lon: 4.8 },
+      to: { lat: 45.8, lon: 4.9 },
+      profile: 'car',
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expect(promise).rejects.toMatchObject({ kind: 'aborted' });
+    expect(fakeFetch).toHaveBeenCalledTimes(1);
   });
 });

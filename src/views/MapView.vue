@@ -27,6 +27,9 @@ import { getMapConfig } from '@/config/mapConfig';
 import { fr } from '@/i18n/fr';
 import { createGeocodingClient } from '@/services/geocoding';
 import { createGeolocationAdapter } from '@/services/geolocation';
+import { withGeocodingCache } from '@/services/http/cachedGeocodingClient';
+import { withRoutingCache } from '@/services/http/cachedRoutingClient';
+import { CircuitBreaker } from '@/services/http/circuitBreaker';
 import { createRoutingClient } from '@/services/routing';
 import { createVoiceGuidance } from '@/services/voiceGuidance';
 import type { GeocodingPlace, MapCoords, MapStatus, MapViewportState } from '@/types/geo';
@@ -44,8 +47,30 @@ const appVersionText = formatAppVersion();
 const appVersionLabel = `${fr.version.label} ${APP_VERSION}`;
 const mapState = useMapState();
 const geoAdapter = createGeolocationAdapter();
-const geocodingClient = createGeocodingClient(config.apiBaseUrl);
-const routingClient = createRoutingClient(config.apiBaseUrl);
+// Résilience réseau : timeouts bornés, réessai des seules erreurs réseau/timeout
+// client (jamais 422/502/504), cache TTL single-flight et repli périmé signalé.
+const geocodingClient = withGeocodingCache(
+  createGeocodingClient(config.apiBaseUrl, undefined, {
+    timeoutMs: 7_000,
+    retry: { attempts: 3, baseDelayMs: 300, maxDelayMs: 1_200, jitterRatio: 0.25 },
+  }),
+  {
+    ttlMs: 300_000,
+    maxEntries: 80,
+    breaker: new CircuitBreaker({ failureThreshold: 3, resetTimeoutMs: 30_000 }),
+  },
+);
+const routingClient = withRoutingCache(
+  createRoutingClient(config.apiBaseUrl, undefined, {
+    timeoutMs: 12_000,
+    retry: { attempts: 3, baseDelayMs: 300, maxDelayMs: 1_500, jitterRatio: 0.25 },
+  }),
+  {
+    ttlMs: 60_000,
+    maxEntries: 40,
+    breaker: new CircuitBreaker({ failureThreshold: 3, resetTimeoutMs: 30_000 }),
+  },
+);
 
 const search = useAddressSearch({
   client: geocodingClient,
@@ -610,6 +635,7 @@ onBeforeUnmount(() => {
               :origin-mode="routePlanner.originMode.value"
               :has-user-location="Boolean(mapState.userLocation.value)"
               :error-message="routePlanner.errorMessage.value"
+              :source-notice="routePlanner.sourceNotice.value"
               @close="handleCloseRoutePlanner"
               @select-profile="handleSelectRouteProfile"
               @set-avoid="handleSetRouteAvoidOption"

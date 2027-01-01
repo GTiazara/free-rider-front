@@ -1,11 +1,7 @@
+import { prepareNavigationRoute } from '@/services/geo/preparedRoute';
 import type { MapCoords } from '@/types/geo';
 import type { RouteOption, RouteProfile } from '@/types/routing';
-import {
-  bearingDegrees,
-  computeCumulativeDistances,
-  isValidMapCoords,
-  resolveNavigationSteps,
-} from '@/utils/navigation';
+import { isValidMapCoords } from '@/utils/navigation';
 
 /** Intervalle réel entre deux relevés simulés (ms). */
 export const SIMULATION_TICK_INTERVAL_MS = 200;
@@ -157,9 +153,12 @@ export function createNavigationSimulation(
     return null;
   }
 
-  const geometry = route.geometry;
-  const cumulative = computeCumulativeDistances(geometry);
-  const routeLengthMeters = cumulative[cumulative.length - 1] ?? 0;
+  // L'itinéraire préparé (mémoïsé par référence) évite de recalculer les
+  // distances cumulées et l'index WASM à chaque démarrage de simulation.
+  const prepared = prepareNavigationRoute(route);
+  const geometry = prepared.geometry;
+  const cumulative = prepared.cumulative;
+  const routeLengthMeters = prepared.routeLengthMeters;
   if (!isPositiveFinite(routeLengthMeters)) return null;
 
   const profile = route.profile;
@@ -167,8 +166,8 @@ export function createNavigationSimulation(
   const profileMaxKmh = MAX_SPEED_KMH_BY_PROFILE[profile] ?? 50;
   const acceleration = ACCELERATION_MPS2_BY_PROFILE[profile] ?? 2;
 
-  const steps = resolveNavigationSteps(route);
-  const speedZones: SpeedZone[] = [];
+  const steps = prepared.steps;
+  const stepZones: SpeedZone[] = [];
   for (const step of steps) {
     const startIndex = clamp(step.geometryIndex, 0, geometry.length - 1);
     const endIndex = clamp(step.endGeometryIndex, startIndex, geometry.length - 1);
@@ -180,16 +179,36 @@ export function createNavigationSimulation(
         ? step.speedLimitKmh
         : null;
     const targetKmh = clamp(limitKmh ?? defaultSpeedKmh, 1, profileMaxKmh);
-    speedZones.push({
+    stepZones.push({
       startMeters,
       endMeters,
       speedMetersPerSecond: targetKmh / 3.6,
     });
   }
+  const portionZones: SpeedZone[] = [];
+  for (const range of prepared.speedLimits) {
+    const startIndex = clamp(range.startGeometryIndex, 0, geometry.length - 1);
+    const endIndex = clamp(range.endGeometryIndex, startIndex, geometry.length - 1);
+    const startMeters = cumulative[startIndex] ?? 0;
+    const endMeters = cumulative[endIndex] ?? startMeters;
+    if (!(endMeters > startMeters)) continue;
+    portionZones.push({
+      startMeters,
+      endMeters,
+      speedMetersPerSecond: clamp(range.speedLimitKmh, 1, profileMaxKmh) / 3.6,
+    });
+  }
+  const speedZones: SpeedZone[] = [...stepZones, ...portionZones];
   const defaultSpeedMetersPerSecond = clamp(defaultSpeedKmh, 1, profileMaxKmh) / 3.6;
 
   function targetSpeedAt(distanceMeters: number): number {
-    const zone = speedZones.find(
+    // Les portions explicites (limitations par arête) priment sur la limite
+    // grossière de l'étape, qui sert de repli pour les zones inconnues.
+    const portion = portionZones.find(
+      candidate => distanceMeters >= candidate.startMeters && distanceMeters < candidate.endMeters,
+    );
+    if (portion) return portion.speedMetersPerSecond;
+    const zone = stepZones.find(
       candidate => distanceMeters >= candidate.startMeters && distanceMeters < candidate.endMeters,
     );
     if (zone) return zone.speedMetersPerSecond;
@@ -223,31 +242,20 @@ export function createNavigationSimulation(
   }
 
   let estimatedDurationSeconds = 0;
-  for (const zone of speedZones) {
-    const length = Math.max(0, zone.endMeters - zone.startMeters);
-    estimatedDurationSeconds += length / zone.speedMetersPerSecond;
+  for (let index = 0; index < cumulative.length - 1; index += 1) {
+    const length = Math.max(0, cumulative[index + 1] - cumulative[index]);
+    if (length <= 0) continue;
+    const midpoint = cumulative[index] + length / 2;
+    estimatedDurationSeconds += length / targetSpeedAt(midpoint);
   }
   if (estimatedDurationSeconds <= 0) {
     estimatedDurationSeconds = routeLengthMeters / defaultSpeedMetersPerSecond;
   }
 
   function locate(distanceMeters: number): { position: MapCoords; heading: number } {
-    const clamped = clamp(distanceMeters, 0, routeLengthMeters);
-    let index = 0;
-    while (index < cumulative.length - 2 && cumulative[index + 1] <= clamped) {
-      index += 1;
-    }
-    const start = geometry[index];
-    const end = geometry[index + 1];
-    const segmentLength = cumulative[index + 1] - cumulative[index];
-    const t = segmentLength > 0 ? clamp((clamped - cumulative[index]) / segmentLength, 0, 1) : 0;
-    return {
-      position: {
-        lat: start.lat + (end.lat - start.lat) * t,
-        lon: start.lon + (end.lon - start.lon) * t,
-      },
-      heading: bearingDegrees(start, end),
-    };
+    // Localisation déléguée à l'index préparé (WASM avec fallback JS).
+    const located = prepared.locate(distanceMeters);
+    return { position: located.position, heading: located.heading };
   }
 
   let travelledMeters = 0;

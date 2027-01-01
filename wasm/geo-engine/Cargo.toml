@@ -1,0 +1,17 @@
+[package]
+name = "geo-engine"
+version = "0.3.2"
+edition = "2021"
+description = "Moteur géométrique WebAssembly de LogPoseMap (calculs chauds de navigation)."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

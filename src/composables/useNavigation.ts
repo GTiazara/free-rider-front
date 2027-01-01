@@ -1,6 +1,7 @@
-import { computed, readonly, ref } from 'vue';
+import { computed, readonly, ref, shallowRef } from 'vue';
 import { fr } from '@/i18n/fr';
 import type { GeolocationAdapter } from '@/services/geolocation';
+import { disposePreparedNavigationRoute } from '@/services/geo/preparedRoute';
 import {
   createNavigationStorage,
   type NavigationSnapshot,
@@ -106,7 +107,10 @@ export function useNavigation(options: UseNavigationOptions) {
   const baseSimulationTimeScale = normalizeSimulationTimeScale(options.simulationTimeScale);
 
   const status = ref<NavigationStatus>('idle');
-  const route = ref<RouteOption | null>(null);
+  // `shallowRef` conserve l'identité brute de l'itinéraire : la mémoïsation
+  // de l'itinéraire préparé (WeakMap) et la libération de son index WASM
+  // restent cohérentes entre la simulation et l'état de navigation.
+  const route = shallowRef<RouteOption | null>(null);
   const destination = ref<RouteDestination | null>(null);
   const position = ref<MapCoords | null>(null);
   const heading = ref<number | null>(null);
@@ -420,6 +424,10 @@ export function useNavigation(options: UseNavigationOptions) {
         stopSimulation();
         clearStaleTimer();
         resetGpsStale();
+        if (route.value) {
+          // Arrivée : la navigation est terminée, on libère l'index WASM.
+          disposePreparedNavigationRoute(route.value);
+        }
         wakeLock.release();
         storage.clear();
         detachLifecycle();
@@ -484,6 +492,9 @@ export function useNavigation(options: UseNavigationOptions) {
       }
 
       const nextRoute = routes[0];
+      if (route.value && route.value !== nextRoute) {
+        disposePreparedNavigationRoute(route.value);
+      }
       route.value = nextRoute;
       rerouteCount.value += 1;
       rerouteInFlight = false;
@@ -514,6 +525,9 @@ export function useNavigation(options: UseNavigationOptions) {
     stopWatch();
     clearStaleTimer();
     runToken += 1;
+    if (route.value && route.value !== payload.route) {
+      disposePreparedNavigationRoute(route.value);
+    }
     route.value = payload.route;
     destination.value = payload.destination;
     position.value = null;
@@ -588,6 +602,9 @@ export function useNavigation(options: UseNavigationOptions) {
     stopWatch();
     clearStaleTimer();
     runToken += 1;
+    if (route.value && route.value !== snapshot.route) {
+      disposePreparedNavigationRoute(route.value);
+    }
     route.value = snapshot.route;
     destination.value = snapshot.destination;
     position.value = snapshot.position ? { ...snapshot.position } : null;
@@ -621,6 +638,10 @@ export function useNavigation(options: UseNavigationOptions) {
   function resetRuntimeState() {
     stopSimulation();
     status.value = 'idle';
+    if (route.value) {
+      // Libère l'index WASM de l'itinéraire actif (arrêt ou fin de session).
+      disposePreparedNavigationRoute(route.value);
+    }
     route.value = null;
     destination.value = null;
     position.value = null;

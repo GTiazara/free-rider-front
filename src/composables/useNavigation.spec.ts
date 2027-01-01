@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fr } from '@/i18n/fr';
+import {
+  JsGeoEngine,
+  setGeoEngine,
+  type GeoEngine,
+  type RouteIndexHandle,
+} from '@/services/geo/geoEngine';
 import type { GeolocationAdapter } from '@/services/geolocation';
 import {
   createNavigationStorage,
@@ -222,6 +228,7 @@ describe('useNavigation', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    setGeoEngine(null);
     window.localStorage.clear();
     Object.defineProperty(navigator, 'onLine', {
       configurable: true,
@@ -880,5 +887,59 @@ describe('useNavigation', () => {
     expect(navigation.status.value).toBe('idle');
     expect(navigation.simulationActive.value).toBe(false);
     expect(watchPosition).not.toHaveBeenCalled();
+  });
+
+  it('libère l’index préparé au changement d’itinéraire et à l’arrêt', () => {
+    const base = new JsGeoEngine();
+    const handles: RouteIndexHandle[] = [];
+    const engine: GeoEngine = {
+      kind: 'js',
+      haversineMeters: base.haversineMeters.bind(base),
+      bearingDegrees: base.bearingDegrees.bind(base),
+      normalizeBearing: base.normalizeBearing.bind(base),
+      createRouteIndex: geometry => {
+        const handle = base.createRouteIndex(geometry);
+        if (handle) handles.push(handle);
+        return handle;
+      },
+    };
+    setGeoEngine(engine);
+    const { navigation, emitSample } = setup();
+    // Objets neufs pour ne pas hériter d'itinéraires préparés d'autres tests.
+    const freshRoute: RouteOption = {
+      ...route,
+      id: 'index-test-route',
+      geometry: route.geometry.map(point => ({ ...point })),
+      steps: route.steps?.map(step => ({ ...step })),
+    };
+    const freshReroute: RouteOption = {
+      ...reroutedRoute,
+      id: 'index-test-reroute',
+      geometry: reroutedRoute.geometry.map(point => ({ ...point })),
+      steps: reroutedRoute.steps?.map(step => ({ ...step })),
+    };
+
+    navigation.start({ route: freshRoute, destination });
+    emitSample();
+    expect(handles).toHaveLength(1);
+    expect(handles[0].disposed).toBe(false);
+
+    // Changement d’itinéraire via une nouvelle simulation : l’ancien index est libéré.
+    expect(navigation.startSimulation({ route: freshReroute, destination })).toBe(true);
+    expect(handles).toHaveLength(2);
+    expect(handles[0].disposed).toBe(true);
+    expect(handles[1].disposed).toBe(false);
+
+    // Arrêt : libère l’index du nouvel itinéraire.
+    navigation.stop();
+    expect(handles[1].disposed).toBe(true);
+
+    // Redémarrage sur le même itinéraire : un nouvel index est recréé.
+    navigation.start({ route: freshRoute, destination });
+    emitSample();
+    expect(handles).toHaveLength(3);
+    expect(handles[2].disposed).toBe(false);
+    navigation.stop();
+    expect(handles[2].disposed).toBe(true);
   });
 });

@@ -67,7 +67,8 @@ const speedAriaLabel = computed(() =>
   fr.navigation.speedValueAriaLabel.replace('{speed}', speedText.value),
 );
 const speedLimitKmh = computed<number | null>(() => {
-  const raw = props.progress?.currentStep?.speedLimitKmh;
+  const raw =
+    props.progress?.speedLimitKmh ?? props.progress?.currentStep?.speedLimitKmh;
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null;
   return Math.round(raw);
 });

@@ -41,6 +41,7 @@ const props = defineProps<{
   originMode: RouteOriginMode;
   hasUserLocation: boolean;
   errorMessage: string;
+  sourceNotice?: string;
 }>();
 
 const emit = defineEmits<{
@@ -252,6 +253,9 @@ function routeTitle(index: number): string {
     </div>
 
     <template v-else-if="props.status === 'success' && props.routes.length > 0">
+      <p v-if="props.sourceNotice" class="route-source-notice" role="status">
+        {{ props.sourceNotice }}
+      </p>
       <div
         class="route-list"
         role="group"
@@ -439,6 +443,18 @@ function routeTitle(index: number): string {
   padding: 5px 10px;
   font-size: 12px;
   white-space: nowrap;
+}
+
+.route-source-notice {
+  margin: 0;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid #f59e0b;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 12.5px;
+  line-height: 1.4;
+  font-weight: 600;
 }
 
 .route-hint,

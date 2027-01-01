@@ -1,5 +1,6 @@
 import { computed, readonly, ref } from 'vue';
 import { fr } from '@/i18n/fr';
+import { getRoutingRouteSource } from '@/services/http/cachedRoutingClient';
 import { RoutingApiError, type RoutingClient } from '@/services/routing';
 import type { MapCoords } from '@/types/geo';
 import {
@@ -45,6 +46,7 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
   const routes = ref<RouteOption[]>([]);
   const selectedRouteId = ref<string | null>(null);
   const errorMessage = ref('');
+  const sourceNotice = ref('');
 
   let activeController: AbortController | null = null;
   let requestSeq = 0;
@@ -83,6 +85,7 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
 
     status.value = 'loading';
     errorMessage.value = '';
+    sourceNotice.value = '';
     routes.value = [];
     selectedRouteId.value = null;
 
@@ -104,18 +107,22 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
         status.value = 'empty';
         selectedRouteId.value = null;
         errorMessage.value = fr.routing.errorNoRoute;
+        sourceNotice.value = '';
         return;
       }
 
       status.value = 'success';
       selectedRouteId.value = result[0].id;
       errorMessage.value = '';
+      sourceNotice.value =
+        getRoutingRouteSource(result) === 'stale-cache' ? fr.routing.staleRouteNotice : '';
     } catch (error) {
       if (seq !== requestSeq) return;
       if (error instanceof RoutingApiError && error.kind === 'aborted') return;
 
       routes.value = [];
       selectedRouteId.value = null;
+      sourceNotice.value = '';
       if (error instanceof RoutingApiError && error.kind === 'no-route') {
         status.value = 'empty';
         errorMessage.value = error.message;
@@ -136,6 +143,7 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
     destination.value = nextDestination;
     isOpen.value = true;
     errorMessage.value = '';
+    sourceNotice.value = '';
     routes.value = [];
     selectedRouteId.value = null;
 
@@ -227,6 +235,7 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
     routes.value = [];
     selectedRouteId.value = null;
     errorMessage.value = '';
+    sourceNotice.value = '';
   }
 
   return {
@@ -242,6 +251,7 @@ export function useRoutePlanner(options: UseRoutePlannerOptions) {
     selectedRouteId: readonly(selectedRouteId),
     selectedRoute,
     errorMessage: readonly(errorMessage),
+    sourceNotice: readonly(sourceNotice),
     open,
     setProfile,
     setAvoidOption,

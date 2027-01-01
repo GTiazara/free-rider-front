@@ -18,6 +18,8 @@ import {
   isPlausibleGpsMove,
   normalizeBearing,
   projectOnRoute,
+  normalizeRouteSpeedLimits,
+  resolveCurrentSpeedLimitKmh,
   resolveNavigationSteps,
   resolveNavigationHeading,
   sanitizeGpsAccuracyMeters,
@@ -512,5 +514,73 @@ describe('résolution du cap de navigation', () => {
   it('ne réinitialise jamais le cap à 0°', () => {
     expect(resolveNavigationHeading(null, A, A, null)).toBeNull();
     expect(resolveNavigationHeading(null, null, A, null)).toBeNull();
+  });
+});
+
+describe('limitation de vitesse par portion de route', () => {
+  const A: MapCoords = { lat: 45.75, lon: 4.83 };
+  const MID: MapCoords = { lat: 45.75, lon: 4.84 };
+  const B: MapCoords = { lat: 45.75, lon: 4.85 };
+  const route = {
+    id: 'portion-limits',
+    profile: 'car' as const,
+    distanceMeters: 1560,
+    durationSeconds: 120,
+    geometry: [A, MID, B],
+    steps: [
+      {
+        ...step0,
+        geometryIndex: 0,
+        endGeometryIndex: 2,
+        speedLimitKmh: 50,
+      },
+    ],
+    speedLimits: [
+      { startGeometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: 30 },
+      { startGeometryIndex: 1, endGeometryIndex: 2, speedLimitKmh: 70 },
+    ],
+  };
+
+  it('normalise défensivement les portions (bornes, limites invalides, tri)', () => {
+    expect(
+      normalizeRouteSpeedLimits(
+        [
+          { startGeometryIndex: 5, endGeometryIndex: 9, speedLimitKmh: 90 },
+          { startGeometryIndex: 1, endGeometryIndex: 2, speedLimitKmh: 30 },
+          { startGeometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: -10 },
+          { startGeometryIndex: 0, endGeometryIndex: 0, speedLimitKmh: 50 },
+          { startGeometryIndex: Number.NaN, endGeometryIndex: 1, speedLimitKmh: 50 },
+        ],
+        3,
+      ),
+    ).toEqual([{ startGeometryIndex: 1, endGeometryIndex: 2, speedLimitKmh: 30 }]);
+  });
+
+  it('résout la limite du segment courant et retombe sur l’étape en cas de trou', () => {
+    expect(
+      resolveCurrentSpeedLimitKmh({ geometryIndex: 0, speedLimitKmh: 50 }, route.speedLimits, 0, 3),
+    ).toBe(30);
+    expect(
+      resolveCurrentSpeedLimitKmh({ geometryIndex: 0, speedLimitKmh: 50 }, route.speedLimits, 1, 3),
+    ).toBe(70);
+    expect(
+      resolveCurrentSpeedLimitKmh({ geometryIndex: 0, speedLimitKmh: 50 }, [], 1, 3),
+    ).toBe(50);
+    // Trou après une portion connue de l'étape : la dernière limite connue est conservée.
+    expect(
+      resolveCurrentSpeedLimitKmh({ geometryIndex: 0, speedLimitKmh: 50 }, [
+        { startGeometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: 30 },
+      ], 1, 3),
+    ).toBe(30);
+  });
+
+  it('expose la limite de la portion courante dans NavigationState', () => {
+    const onFirst = computeNavigationState(route, { lat: A.lat, lon: A.lon + 0.004 });
+    expect(onFirst.segmentIndex).toBe(0);
+    expect(onFirst.speedLimitKmh).toBe(30);
+
+    const onSecond = computeNavigationState(route, { lat: A.lat, lon: MID.lon + 0.004 });
+    expect(onSecond.segmentIndex).toBe(1);
+    expect(onSecond.speedLimitKmh).toBe(70);
   });
 });

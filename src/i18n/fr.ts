@@ -20,6 +20,7 @@ export const fr = {
     errorNetwork: 'Impossible de joindre le service de recherche. Vérifiez votre connexion.',
     errorTimeout: 'La recherche met trop de temps à répondre.',
     errorServer: 'Le service de recherche d’adresses est temporairement indisponible.',
+    errorAborted: 'Requête annulée.',
     retry: 'Réessayer',
     suggestionsAriaLabel: 'Suggestions d’adresses',
     minCharsHint: 'Saisissez au moins 3 caractères pour lancer la recherche.',
@@ -79,6 +80,8 @@ export const fr = {
     errorNoRoute:
       'Aucun itinéraire n’a pu être calculé entre ces deux points pour ce mode de déplacement.',
     errorAborted: 'Requête annulée.',
+    staleRouteNotice:
+      'Itinéraire affiché depuis le dernier calcul connu (connexion au service momentanément indisponible).',
     routesAriaLabel: 'Itinéraires proposés',
     primary: 'Itinéraire principal',
     alternate: 'Alternative',

@@ -2,11 +2,15 @@ import { defineConfig, devices } from '@playwright/test';
 
 export default defineConfig({
   testDir: './e2e',
-  timeout: 30_000,
+  timeout: 45_000,
   expect: {
     timeout: 10_000,
   },
   fullyParallel: false,
+  // Un seul worker : les scènes MapLibre/WebGL SwiftShader saturent le CPU
+  // lorsqu'elles tournent en parallèle et rendent les attentes temporelles
+  // (simulation temps réel, animations) non déterministes.
+  workers: 1,
   retries: 0,
   reporter: [['list']],
   use: {

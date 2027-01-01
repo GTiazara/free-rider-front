@@ -16,7 +16,7 @@ import {
   type NavigationCameraPadding,
   type NavigationPose,
 } from '@/utils/navigationSmoothing';
-import { buildRouteFeatureCollection, collectRoutePoints } from '@/utils/routeGeometry';
+import { collectRoutePoints, createRouteFeatureCollectionMemo } from '@/utils/routeGeometry';
 
 const ROUTE_SOURCE_ID = 'fr-routes';
 const SECONDARY_CASING_LAYER_ID = 'fr-routes-secondary-casing';
@@ -358,8 +358,15 @@ function updateRouteOriginMarker() {
   }
 }
 
+// Mémoïse le GeoJSON des itinéraires par références (routes, sélection) : les
+// mises à jour de position GPS ne reconstruisent plus les tableaux de coordonnées.
+const routeCollectionMemo = createRouteFeatureCollectionMemo();
+
 function routeGeoJson(): GeoJSON {
-  return buildRouteFeatureCollection(props.routes, props.selectedRouteId) as unknown as GeoJSON;
+  return routeCollectionMemo.build(
+    props.routes,
+    props.selectedRouteId,
+  ) as unknown as GeoJSON;
 }
 
 function ensureRouteLayers() {

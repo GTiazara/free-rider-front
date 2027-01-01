@@ -44,6 +44,37 @@ export function buildRouteFeatureCollection(
   return { type: 'FeatureCollection', features };
 }
 
+export interface RouteFeatureCollectionMemo {
+  /**
+   * Retourne la collection GeoJSON en la reconstruisant uniquement quand les
+   * références de `routes` ou `selectedRouteId` ont changé.
+   */
+  build(routes: readonly RouteOption[], selectedRouteId: string | null): RouteFeatureCollection;
+}
+
+/** Mémoïsation par références pour éviter de reconstruire le GeoJSON à chaque rendu. */
+export function createRouteFeatureCollectionMemo(): RouteFeatureCollectionMemo {
+  let lastRoutes: readonly RouteOption[] | null = null;
+  let lastSelectedRouteId: string | null = null;
+  let lastCollection: RouteFeatureCollection | null = null;
+  return {
+    build(routes, selectedRouteId) {
+      if (
+        lastCollection &&
+        routes === lastRoutes &&
+        selectedRouteId === lastSelectedRouteId
+      ) {
+        return lastCollection;
+      }
+      const collection = buildRouteFeatureCollection(routes, selectedRouteId);
+      lastRoutes = routes;
+      lastSelectedRouteId = selectedRouteId;
+      lastCollection = collection;
+      return collection;
+    },
+  };
+}
+
 export function collectRoutePoints(routes: readonly RouteOption[]): Array<[number, number]> {
   const points: Array<[number, number]> = [];
   for (const route of routes) {

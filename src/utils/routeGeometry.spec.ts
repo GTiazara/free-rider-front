@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { RouteOption } from '@/types/routing';
-import { buildRouteFeatureCollection, collectRoutePoints } from './routeGeometry';
+import {
+  buildRouteFeatureCollection,
+  collectRoutePoints,
+  createRouteFeatureCollectionMemo,
+} from './routeGeometry';
 
 const routes: RouteOption[] = [
   {
@@ -106,5 +110,24 @@ describe('routeGeometry', () => {
       [4.8902, 45.7719],
       [4.8, 45.7],
     ]);
+  });
+
+  it('mémoïse la FeatureCollection par références (routes, sélection)', () => {
+    const memo = createRouteFeatureCollectionMemo();
+    const first = memo.build(routes, 'primary');
+    // Mêmes références : la même collection est réutilisée sans reconstruction.
+    expect(memo.build(routes, 'primary')).toBe(first);
+    // Changement de sélection : reconstruction.
+    const selected = memo.build(routes, 'alternate-1');
+    expect(selected).not.toBe(first);
+    expect(selected.features[0].properties.selected).toBe(false);
+    expect(selected.features[1].properties.selected).toBe(true);
+    // Même contenu mais nouvelles références : reconstruction.
+    const clonedRoutes = routes.map(route => ({ ...route }));
+    const cloned = memo.build(clonedRoutes, 'alternate-1');
+    expect(cloned).not.toBe(selected);
+    expect(cloned).toEqual(selected);
+    // Retour aux références d'origine : nouvelle reconstruction (pas de cache multi-clés).
+    expect(memo.build(routes, 'alternate-1')).not.toBe(selected);
   });
 });

@@ -262,4 +262,19 @@ describe('RoutePlannerPanel', () => {
     await alert.find('.route-retry').trigger('click');
     expect(wrapper.emitted('retry')).toHaveLength(1);
   });
+
+  it('affiche la notice de provenance périmée en rôle status', () => {
+    const withoutNotice = mountPanel({ status: 'success', routes: [primaryRoute] });
+    expect(withoutNotice.find('.route-source-notice').exists()).toBe(false);
+
+    const wrapper = mountPanel({
+      status: 'success',
+      routes: [primaryRoute],
+      sourceNotice: fr.routing.staleRouteNotice,
+    });
+    const notice = wrapper.find('.route-source-notice');
+    expect(notice.exists()).toBe(true);
+    expect(notice.attributes('role')).toBe('status');
+    expect(notice.text()).toBe(fr.routing.staleRouteNotice);
+  });
 });

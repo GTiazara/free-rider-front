@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fr } from '@/i18n/fr';
+import { markRoutingRoutes } from '@/services/http/cachedRoutingClient';
 import { RoutingApiError, type RoutingClient } from '@/services/routing';
 import type { MapCoords } from '@/types/geo';
 import type { RouteDestination, RouteOption, RouteProfile } from '@/types/routing';
@@ -528,5 +529,36 @@ describe('useRoutePlanner', () => {
     const signal = calculateRoute.mock.calls[0][0].signal as AbortSignal;
     planner.dispose();
     expect(signal.aborted).toBe(true);
+  });
+
+  it('expose sourceNotice quand l’itinéraire provient du cache périmé puis l’efface', async () => {
+    const user = { lat: 48.8566, lon: 2.3522 };
+    const { planner, calculateRoute } = setup({ user });
+
+    // Provenance stale-cache : notice affichée.
+    const stale = markRoutingRoutes([primaryCar], 'stale-cache');
+    calculateRoute.mockResolvedValueOnce(stale);
+    planner.open(destination);
+    await flushPromises();
+    expect(planner.status.value).toBe('success');
+    expect(planner.sourceNotice.value).toBe(fr.routing.staleRouteNotice);
+
+    // Recalcul normal : la notice est effacée.
+    calculateRoute.mockResolvedValueOnce(markRoutingRoutes([primaryCar], 'network'));
+    planner.setProfile('motorcycle');
+    await flushPromises();
+    expect(planner.sourceNotice.value).toBe('');
+
+    // Erreur : pas de notice résiduelle.
+    calculateRoute.mockResolvedValueOnce(markRoutingRoutes([primaryCar], 'stale-cache'));
+    planner.setProfile('car');
+    await flushPromises();
+    expect(planner.sourceNotice.value).toBe(fr.routing.staleRouteNotice);
+
+    calculateRoute.mockRejectedValueOnce(new RoutingApiError(fr.routing.errorServer, 'server', 502));
+    planner.setProfile('motorcycle');
+    await flushPromises();
+    expect(planner.status.value).toBe('error');
+    expect(planner.sourceNotice.value).toBe('');
   });
 });

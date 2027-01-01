@@ -1,9 +1,11 @@
 import { fr } from '@/i18n/fr';
+import { prepareNavigationRoute } from '@/services/geo/preparedRoute';
 import type { MapCoords } from '@/types/geo';
 import {
   normalizeSpeedLimitKmh,
   type RouteLane,
   type RouteOption,
+  type RouteSpeedLimitRange,
   type RouteStep,
 } from '@/types/routing';
 
@@ -31,6 +33,7 @@ export type NavigationRoute = Pick<
   'geometry' | 'distanceMeters' | 'durationSeconds'
 > & {
   steps?: readonly RouteStep[];
+  speedLimits?: readonly RouteSpeedLimitRange[];
 };
 
 export interface NavigationStateOptions {
@@ -54,6 +57,8 @@ export interface NavigationState {
   currentStep: RouteStep | null;
   nextStep: RouteStep | null;
   distanceToNextStepMeters: number;
+  /** Limitation de vitesse de la portion de route courante (km/h), repli étape. */
+  speedLimitKmh?: number | null;
   offRoute: boolean;
   arrived: boolean;
   routeLengthMeters: number;
@@ -372,6 +377,74 @@ export function projectOnRoute(
   return best;
 }
 
+/**
+ * Normalise défensivement les portions de limitation de vitesse d'un itinéraire
+ * (indices bornés à la géométrie, limites valides ≤ 300 km/h, tri par début).
+ */
+export function normalizeRouteSpeedLimits(
+  ranges: readonly RouteSpeedLimitRange[] | undefined,
+  geometryLength: number,
+): RouteSpeedLimitRange[] {
+  if (!Array.isArray(ranges) || geometryLength < 2) return [];
+  const maxIndex = geometryLength - 1;
+  const normalized: RouteSpeedLimitRange[] = [];
+  for (const raw of ranges) {
+    if (!raw || typeof raw !== 'object') continue;
+    const limit = normalizeSpeedLimitKmh(raw.speedLimitKmh);
+    if (limit === null) continue;
+    if (
+      typeof raw.startGeometryIndex !== 'number' ||
+      !Number.isFinite(raw.startGeometryIndex) ||
+      typeof raw.endGeometryIndex !== 'number' ||
+      !Number.isFinite(raw.endGeometryIndex)
+    ) {
+      continue;
+    }
+    const start = clamp(Math.trunc(raw.startGeometryIndex), 0, maxIndex);
+    const end = clamp(Math.trunc(raw.endGeometryIndex), 0, maxIndex);
+    if (end <= start) continue;
+    normalized.push({ startGeometryIndex: start, endGeometryIndex: end, speedLimitKmh: limit });
+  }
+  normalized.sort(
+    (a, b) =>
+      a.startGeometryIndex - b.startGeometryIndex || a.endGeometryIndex - b.endGeometryIndex,
+  );
+  return normalized;
+}
+
+/**
+ * Résout la limitation de vitesse applicable au segment courant (index du segment
+ * `geometry[i] → geometry[i+1]`) : portion explicite couvrant le segment, sinon
+ * dernière portion connue de l'étape courante, sinon limitation de l'étape.
+ */
+export function resolveCurrentSpeedLimitKmh(
+  step: Pick<RouteStep, 'geometryIndex' | 'speedLimitKmh'> | null,
+  speedLimits: readonly RouteSpeedLimitRange[] | undefined,
+  segmentIndex: number,
+  geometryLength: number,
+): number | null {
+  const stepLimit = normalizeSpeedLimitKmh(step?.speedLimitKmh);
+  const ranges = normalizeRouteSpeedLimits(speedLimits, geometryLength);
+  if (ranges.length > 0 && Number.isInteger(segmentIndex) && segmentIndex >= 0) {
+    let fallback: number | null = null;
+    const stepStart = Math.max(0, step?.geometryIndex ?? 0);
+    for (const range of ranges) {
+      if (range.startGeometryIndex <= segmentIndex && segmentIndex < range.endGeometryIndex) {
+        return range.speedLimitKmh;
+      }
+      if (
+        range.endGeometryIndex <= segmentIndex &&
+        range.endGeometryIndex >= stepStart &&
+        (fallback === null || range.endGeometryIndex >= stepStart)
+      ) {
+        fallback = range.speedLimitKmh;
+      }
+    }
+    if (fallback !== null) return fallback;
+  }
+  return stepLimit;
+}
+
 export function createFallbackStep(route: NavigationRoute): RouteStep {
   const geometryLength = Array.isArray(route.geometry) ? route.geometry.length : 0;
   return {
@@ -497,7 +570,7 @@ export function resolveNavigationSteps(route: NavigationRoute): RouteStep[] {
 function createNeutralState(
   route: NavigationRoute,
   position: MapCoords,
-  steps: RouteStep[],
+  steps: readonly RouteStep[],
   hasFix: boolean,
 ): NavigationState {
   const first = steps[0] ?? null;
@@ -517,6 +590,7 @@ function createNeutralState(
     currentStep: first,
     nextStep: next,
     distanceToNextStepMeters: 0,
+    speedLimitKmh: normalizeSpeedLimitKmh(first?.speedLimitKmh),
     offRoute: false,
     arrived: false,
     routeLengthMeters: 0,
@@ -528,28 +602,23 @@ export function computeNavigationState(
   position: MapCoords,
   options: NavigationStateOptions = {},
 ): NavigationState {
-  const steps = resolveNavigationSteps(route);
+  const prepared = prepareNavigationRoute(route);
+  const steps = prepared.steps;
   if (!isValidCoords(position)) {
     return createNeutralState(route, position, steps, false);
   }
 
-  const geometry = Array.isArray(route.geometry) ? route.geometry : [];
-  const cumulative = computeCumulativeDistances(geometry);
+  const geometry = prepared.geometry;
   const geometryLength = geometry.length;
-  const routeLengthMeters = geometryLength > 0 ? cumulative[geometryLength - 1] : 0;
-  const projection = projectOnRoute(position, geometry);
+  const routeLengthMeters = prepared.routeLengthMeters;
+  const projection = prepared.project(position);
 
   if (!projection || geometryLength === 0) {
     return { ...createNeutralState(route, position, steps, true), offRoute: false };
   }
 
-  const maxGeometryIndex = Math.max(0, geometryLength - 1);
-  const stepStartMeters = steps.map(
-    step => cumulative[clamp(step.geometryIndex, 0, maxGeometryIndex)] ?? 0,
-  );
-  const stepEndMeters = steps.map(
-    step => cumulative[clamp(step.endGeometryIndex, 0, maxGeometryIndex)] ?? 0,
-  );
+  const stepStartMeters = prepared.stepStartMeters;
+  const stepEndMeters = prepared.stepEndMeters;
 
   const offRouteThreshold = options.offRouteThresholdMeters ?? DEFAULT_OFF_ROUTE_THRESHOLD_METERS;
   const arrivalThreshold = options.arrivalThresholdMeters ?? DEFAULT_ARRIVAL_THRESHOLD_METERS;
@@ -626,6 +695,12 @@ export function computeNavigationState(
     currentStep,
     nextStep,
     distanceToNextStepMeters,
+    speedLimitKmh: resolveCurrentSpeedLimitKmh(
+      currentStep,
+      route.speedLimits,
+      projection.segmentIndex,
+      geometryLength,
+    ),
     offRoute,
     arrived,
     routeLengthMeters,

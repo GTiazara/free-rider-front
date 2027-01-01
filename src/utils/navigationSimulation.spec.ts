@@ -372,6 +372,50 @@ describe('générateur de simulation de navigation', () => {
     ],
   };
 
+  it('respecte les limitations par portion avant la limite grossière de l’étape', () => {
+    const portionRoute: RouteOption = {
+      id: 'portions',
+      profile: 'car',
+      distanceMeters: Math.round(ROUTE_LENGTH),
+      durationSeconds: 90,
+      geometry: [A, MID, B],
+      steps: [
+        {
+          ...step0,
+          geometryIndex: 0,
+          endGeometryIndex: 2,
+          speedLimitKmh: 50,
+        },
+      ],
+      speedLimits: [
+        { startGeometryIndex: 0, endGeometryIndex: 1, speedLimitKmh: 30 },
+        { startGeometryIndex: 1, endGeometryIndex: 2, speedLimitKmh: 50 },
+      ],
+    };
+    const sim = createNavigationSimulation(portionRoute, { timeScale: 1 });
+    expect(sim).not.toBeNull();
+    const firstSegmentLength = haversineDistanceMeters(A, MID);
+    let sample = sim!.sample();
+    // Monte à 30 km/h sur la première portion (limitée à 30) et n'y dépasse pas.
+    for (let index = 0; index < 700; index += 1) {
+      sample = sim!.advance(200);
+      if (sample.travelledMeters < firstSegmentLength - 2) {
+        expect(sample.speedMetersPerSecond).toBeLessThanOrEqual(30 / 3.6 + 0.15);
+      }
+      if (sample.travelledMeters > firstSegmentLength + 40) break;
+    }
+    // Passée sur la portion à 50 km/h, la vitesse cible augmente.
+    expect(sample.travelledMeters).toBeGreaterThan(firstSegmentLength);
+    let fastest = 0;
+    for (let index = 0; index < 120; index += 1) {
+      sample = sim!.advance(200);
+      fastest = Math.max(fastest, sample.speedMetersPerSecond);
+      if (sample.arrived) break;
+    }
+    expect(fastest).toBeGreaterThan(42 / 3.6);
+    expect(fastest).toBeLessThanOrEqual(50 / 3.6 + 0.15);
+  });
+
   it('refuse les géométries inutilisables', () => {
     expect(createNavigationSimulation({ ...route, geometry: [] })).toBeNull();
     expect(createNavigationSimulation({ ...route, geometry: [A] })).toBeNull();

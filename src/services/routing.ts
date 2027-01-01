@@ -1,4 +1,6 @@
 import { fr } from '@/i18n/fr';
+import { isAbortError, isTimeoutError, resilientFetch } from '@/services/http/resilientFetch';
+import { runWithRetry, type RetryOptions } from '@/services/http/retryPolicy';
 import type { MapCoords } from '@/types/geo';
 import {
   normalizeSpeedLimitKmh,
@@ -8,6 +10,7 @@ import {
   type RouteLane,
   type RouteOption,
   type RouteProfile,
+  type RouteSpeedLimitRange,
   type RouteStep,
   type RoutingResponse,
 } from '@/types/routing';
@@ -37,6 +40,20 @@ export interface CalculateRouteParams {
 
 export interface RoutingClient {
   calculateRoute(params: CalculateRouteParams): Promise<RouteOption[]>;
+}
+
+export interface RoutingClientOptions {
+  /** Délai maximal d'une tentative (ms). Absent = pas de timeout propre. */
+  timeoutMs?: number;
+  /** Politique de réessai des erreurs réseau/timeouts client. */
+  retry?: RetryOptions;
+}
+
+function isRetryableRoutingError(error: unknown): boolean {
+  if (!(error instanceof RoutingApiError)) return false;
+  if (error.kind === 'network') return true;
+  // `timeout` avec un statut = réponse HTTP 504 du serveur : jamais réessayée.
+  return error.kind === 'timeout' && error.status === undefined;
 }
 
 function isValidLatitude(value: unknown): value is number {
@@ -153,6 +170,32 @@ function normalizeSteps(raw: unknown, geometryLength: number): RouteStep[] {
   return steps;
 }
 
+function normalizeSpeedLimitRanges(
+  raw: unknown,
+  geometryLength: number,
+): RouteSpeedLimitRange[] {
+  if (!Array.isArray(raw) || geometryLength < 2) return [];
+  const ranges: RouteSpeedLimitRange[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as {
+      startGeometryIndex?: unknown;
+      endGeometryIndex?: unknown;
+      speedLimitKmh?: unknown;
+    };
+    const limit = normalizeSpeedLimitKmh(candidate.speedLimitKmh);
+    if (limit === null) continue;
+    const start = clampGeometryIndex(candidate.startGeometryIndex, geometryLength);
+    const end = clampGeometryIndex(candidate.endGeometryIndex, geometryLength);
+    if (start === null || end === null || end <= start) continue;
+    ranges.push({ startGeometryIndex: start, endGeometryIndex: end, speedLimitKmh: limit });
+  }
+  ranges.sort(
+    (a, b) => a.startGeometryIndex - b.startGeometryIndex || a.endGeometryIndex - b.endGeometryIndex,
+  );
+  return ranges;
+}
+
 function normalizeRoute(raw: unknown): RouteOption | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as Partial<RouteOption>;
@@ -175,7 +218,11 @@ function normalizeRoute(raw: unknown): RouteOption | null {
     geometry.push({ lat, lon });
   }
 
-  return {
+  const speedLimits = normalizeSpeedLimitRanges(
+    (candidate as { speedLimits?: unknown }).speedLimits,
+    geometry.length,
+  );
+  const route: RouteOption = {
     id: candidate.id,
     profile: candidate.profile as RouteProfile,
     distanceMeters: candidate.distanceMeters,
@@ -183,6 +230,8 @@ function normalizeRoute(raw: unknown): RouteOption | null {
     geometry,
     steps: normalizeSteps(candidate.steps, geometry.length),
   };
+  if (speedLimits.length > 0) route.speedLimits = speedLimits;
+  return route;
 }
 
 export function normalizeRouteOption(raw: unknown): RouteOption | null {
@@ -192,75 +241,100 @@ export function normalizeRouteOption(raw: unknown): RouteOption | null {
 export function createRoutingClient(
   baseUrl: string,
   fetchImpl: typeof fetch = fetch,
+  options: RoutingClientOptions = {},
 ): RoutingClient {
   const normalizedBase = baseUrl.replace(/\/$/, '');
+  const timeoutMs = options.timeoutMs;
+  const useTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+  const retryOptions: RetryOptions = {
+    attempts: 1,
+    ...options.retry,
+    shouldRetry: options.retry?.shouldRetry ?? isRetryableRoutingError,
+  };
 
-  return {
-    async calculateRoute(params: CalculateRouteParams): Promise<RouteOption[]> {
-      const url = new URL(
-        `${normalizedBase}/routing/route`,
-        typeof window !== 'undefined' ? window.location.origin : 'http://localhost',
-      );
-      url.searchParams.set('fromLat', String(params.from.lat));
-      url.searchParams.set('fromLon', String(params.from.lon));
-      url.searchParams.set('toLat', String(params.to.lat));
-      url.searchParams.set('toLon', String(params.to.lon));
-      url.searchParams.set('profile', params.profile);
-      url.searchParams.set('alternatives', String(params.alternatives ?? 2));
-      for (const key of ROUTE_AVOID_KEYS) {
-        url.searchParams.set(key, String(params.avoid?.[key] ?? false));
+  async function requestOnce(params: CalculateRouteParams): Promise<RouteOption[]> {
+    const url = new URL(
+      `${normalizedBase}/routing/route`,
+      typeof window !== 'undefined' ? window.location.origin : 'http://localhost',
+    );
+    url.searchParams.set('fromLat', String(params.from.lat));
+    url.searchParams.set('fromLon', String(params.from.lon));
+    url.searchParams.set('toLat', String(params.to.lat));
+    url.searchParams.set('toLon', String(params.to.lon));
+    url.searchParams.set('profile', params.profile);
+    url.searchParams.set('alternatives', String(params.alternatives ?? 2));
+    for (const key of ROUTE_AVOID_KEYS) {
+      url.searchParams.set(key, String(params.avoid?.[key] ?? false));
+    }
+    url.searchParams.set('traffic', String(params.traffic ?? false));
+
+    try {
+      // Sans option de timeout, le signal externe est transmis tel quel (contrat historique).
+      const response = useTimeout
+        ? await resilientFetch(
+            url.toString(),
+            { method: 'GET', headers: { Accept: 'application/json' } },
+            { signal: params.signal, timeoutMs, fetchImpl },
+          )
+        : await fetchImpl(url.toString(), {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            signal: params.signal,
+          });
+
+      if (response.status === 504) {
+        throw new RoutingApiError(fr.routing.errorTimeout, 'timeout', 504);
       }
-      url.searchParams.set('traffic', String(params.traffic ?? false));
+      if (response.status === 422) {
+        throw new RoutingApiError(fr.routing.errorNoRoute, 'no-route', 422);
+      }
+      if (!response.ok) {
+        throw new RoutingApiError(fr.routing.errorServer, 'server', response.status);
+      }
 
+      let payload: Partial<RoutingResponse>;
       try {
-        const response = await fetchImpl(url.toString(), {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-          signal: params.signal,
-        });
-
-        if (response.status === 504) {
-          throw new RoutingApiError(fr.routing.errorTimeout, 'timeout', 504);
-        }
-        if (response.status === 422) {
-          throw new RoutingApiError(fr.routing.errorNoRoute, 'no-route', 422);
-        }
-        if (!response.ok) {
-          throw new RoutingApiError(fr.routing.errorServer, 'server', response.status);
-        }
-
-        let payload: Partial<RoutingResponse>;
-        try {
-          payload = (await response.json()) as Partial<RoutingResponse>;
-        } catch (error) {
-          if (error instanceof Error && error.name === 'AbortError') {
-            throw new RoutingApiError(fr.routing.errorAborted, 'aborted');
-          }
-          throw new RoutingApiError(fr.routing.errorServer, 'server', response.status);
-        }
-
-        if (!payload || !Array.isArray(payload.routes)) {
-          throw new RoutingApiError(fr.routing.errorServer, 'server', response.status);
-        }
-
-        const routes: RouteOption[] = [];
-        for (const raw of payload.routes) {
-          const route = normalizeRoute(raw);
-          if (!route) {
-            throw new RoutingApiError(fr.routing.errorServer, 'server', response.status);
-          }
-          routes.push(route);
-        }
-        return routes;
+        payload = (await response.json()) as Partial<RoutingResponse>;
       } catch (error) {
-        if (error instanceof RoutingApiError) {
-          throw error;
-        }
-        if (error instanceof Error && error.name === 'AbortError') {
+        if (isAbortError(error)) {
           throw new RoutingApiError(fr.routing.errorAborted, 'aborted');
         }
-        throw new RoutingApiError(fr.routing.errorNetwork, 'network');
+        if (isTimeoutError(error)) {
+          throw new RoutingApiError(fr.routing.errorTimeout, 'timeout');
+        }
+        throw new RoutingApiError(fr.routing.errorServer, 'server', response.status);
       }
+
+      if (!payload || !Array.isArray(payload.routes)) {
+        throw new RoutingApiError(fr.routing.errorServer, 'server', response.status);
+      }
+
+      const routes: RouteOption[] = [];
+      for (const raw of payload.routes) {
+        const route = normalizeRoute(raw);
+        if (!route) {
+          throw new RoutingApiError(fr.routing.errorServer, 'server', response.status);
+        }
+        routes.push(route);
+      }
+      return routes;
+    } catch (error) {
+      if (error instanceof RoutingApiError) {
+        throw error;
+      }
+      if (isTimeoutError(error)) {
+        throw new RoutingApiError(fr.routing.errorTimeout, 'timeout');
+      }
+      if (isAbortError(error)) {
+        throw new RoutingApiError(fr.routing.errorAborted, 'aborted');
+      }
+      throw new RoutingApiError(fr.routing.errorNetwork, 'network');
+    }
+  }
+
+  return {
+    calculateRoute(params: CalculateRouteParams): Promise<RouteOption[]> {
+      return runWithRetry(() => requestOnce(params), retryOptions);
     },
   };
 }
