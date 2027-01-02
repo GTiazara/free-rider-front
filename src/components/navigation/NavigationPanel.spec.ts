@@ -34,6 +34,7 @@ const progress: NavigationState = {
   currentStep: step,
   nextStep: null,
   distanceToNextStepMeters: 0,
+  routeBearingDegrees: null,
   offRoute: false,
   arrived: false,
   routeLengthMeters: 1340,
@@ -150,7 +151,99 @@ describe('NavigationPanel', () => {
     expect(noLimit.find('.nav-speed-cluster .nav-speed-limit').exists()).toBe(false);
   });
 
-  it('utilise les valeurs de l’itinéraire quand aucune progression n’est encore disponible', () => {
+  it('affiche la cohérence entre le cap utilisateur et la direction de l’itinéraire', () => {
+    const withRouteBearing: NavigationState = { ...progress, routeBearingDegrees: 0 };
+    const aligned = mountPanel({
+      progress: withRouteBearing,
+      heading: 20,
+      mapBearing: 0,
+      speedMetersPerSecond: 10,
+    });
+    const summary = aligned.find('.nav-summary');
+    const indicator = summary.find('.nav-coherence');
+    expect(indicator.exists()).toBe(true);
+    expect(indicator.attributes('role')).toBe('img');
+    expect(indicator.attributes('data-status')).toBe('aligned');
+    expect(indicator.attributes('aria-label')).toBe(
+      `Cap : ${fr.navigation.directionCoherence.summaryAligned.replace('{angle}', '20')}`,
+    );
+    expect(indicator.find('.nav-coherence-route').attributes('style')).toContain(
+      'rotate(0deg)',
+    );
+    expect(indicator.find('.nav-coherence-user').attributes('style')).toContain(
+      'rotate(20deg)',
+    );
+    expect(indicator.find('.nav-coherence-idle').exists()).toBe(false);
+    expect(indicator.classes()).toContain('nav-coherence--aligned');
+    expect(aligned.find('.nav-coherence-detail-status').text()).toBe(
+      fr.navigation.directionCoherence.statusAligned,
+    );
+    expect(aligned.find('.nav-coherence-detail-angle').text()).toContain('20°');
+    expect(aligned.find('.nav-coherence-legend').text()).toContain(
+      fr.navigation.directionCoherence.userLegend,
+    );
+    expect(aligned.find('.nav-coherence-legend').text()).toContain(
+      fr.navigation.directionCoherence.routeLegend,
+    );
+
+    const deviating = mountPanel({
+      progress: withRouteBearing,
+      heading: 90,
+      speedMetersPerSecond: 10,
+    });
+    expect(deviating.find('.nav-coherence').attributes('data-status')).toBe('deviating');
+    expect(deviating.find('.nav-coherence-detail-status').text()).toBe(
+      fr.navigation.directionCoherence.statusDeviating,
+    );
+
+    const wrongWay = mountPanel({
+      progress: withRouteBearing,
+      heading: 180,
+      speedMetersPerSecond: 10,
+    });
+    expect(wrongWay.find('.nav-coherence').attributes('data-status')).toBe('wrong-way');
+    expect(wrongWay.find('.nav-coherence').classes()).toContain('nav-coherence--wrong-way');
+    expect(wrongWay.find('.nav-coherence').attributes('aria-label')).toBe(
+      `Cap : ${fr.navigation.directionCoherence.summaryWrongWay.replace('{angle}', '180')}`,
+    );
+    expect(wrongWay.find('.nav-coherence-detail-status').text()).toBe(
+      fr.navigation.directionCoherence.statusWrongWay,
+    );
+
+    // À l'arrêt, le cap opposé reste un simple écart (pas de contresens).
+    const stopped = mountPanel({
+      progress: withRouteBearing,
+      heading: 180,
+      speedMetersPerSecond: 0,
+    });
+    expect(stopped.find('.nav-coherence').attributes('data-status')).toBe('deviating');
+
+    // Les flèches sont exprimées dans le repère de la carte (rotation par le bearing).
+    const rotated = mountPanel({
+      progress: { ...progress, routeBearingDegrees: 80 },
+      heading: 100,
+      mapBearing: 90,
+      speedMetersPerSecond: 10,
+    });
+    expect(rotated.find('.nav-coherence-route').attributes('style')).toContain(
+      'rotate(350deg)',
+    );
+    expect(rotated.find('.nav-coherence-user').attributes('style')).toContain(
+      'rotate(10deg)',
+    );
+
+    // Sans cap ou sans cap d'itinéraire : état neutre en attente.
+    const unknown = mountPanel({ speedMetersPerSecond: 10 });
+    expect(unknown.find('.nav-coherence').attributes('data-status')).toBe('unknown');
+    expect(unknown.find('.nav-coherence').attributes('aria-label')).toContain(
+      fr.navigation.directionCoherence.summaryUnknown,
+    );
+    expect(unknown.find('.nav-coherence-route').exists()).toBe(false);
+    expect(unknown.find('.nav-coherence-user').exists()).toBe(false);
+    expect(unknown.find('.nav-coherence-idle').exists()).toBe(true);
+  });
+
+  it('utilise les valeurs de l\'itinéraire quand aucune progression n\'est encore disponible', () => {
     const wrapper = mountPanel({
       progress: null,
       speedMetersPerSecond: null,

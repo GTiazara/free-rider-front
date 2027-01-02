@@ -362,6 +362,98 @@ describe('useNavigation', () => {
     return { lat: A.lat + 0.001, lon: A.lon };
   }
 
+  it('recalcule en temps réel après un demi-tour confirmé sur le même itinéraire', async () => {
+    const { navigation, calculateRoute, emitSample, pointOnAB, start } = setup();
+    calculateRoute.mockResolvedValue([reroutedRoute]);
+    start();
+
+    // Cap aligné sur le segment nord : aucun recalcul.
+    emitSample({ ...pointOnAB(0.45), heading: 0, speed: 10 });
+    expect(navigation.progress.value?.offRoute).toBe(false);
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    // Demi-tour : premier relevé à contre-sens, confirmation encore insuffisante.
+    emitSample({ ...pointOnAB(0.4), heading: 180, speed: 10 });
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    // Deuxième relevé consécutif à contre-sens, toujours sur le tracé : recalcul.
+    const uturnPosition = pointOnAB(0.35);
+    emitSample({ ...uturnPosition, heading: 180, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    expect(navigation.status.value).toBe('recalculating');
+    expect(navigation.notice.value).toBe(fr.navigation.rerouting);
+    expect(calculateRoute.mock.calls[0][0]).toMatchObject({
+      from: uturnPosition,
+      to: destination.coords,
+      profile: 'car',
+      alternatives: 0,
+      traffic: true,
+    });
+
+    await flushPromises();
+
+    expect(navigation.status.value).toBe('navigating');
+    expect(navigation.route.value).toEqual(reroutedRoute);
+    expect(navigation.rerouteCount.value).toBe(1);
+    expect(navigation.notice.value).toBe(fr.navigation.rerouted);
+    expect(navigation.rerouteError.value).toBe('');
+    // Le cap hérité de l'ancien itinéraire ne relance pas de recalcul immédiat.
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignore un cap opposé à l’arrêt ou à faible allure et réinitialise la confirmation', async () => {
+    const { calculateRoute, emitSample, pointOnAB, start } = setup();
+    calculateRoute.mockResolvedValue([reroutedRoute]);
+    start();
+
+    // À l'arrêt ou trop lent : le cap GPS n'est pas exploitable.
+    emitSample({ ...pointOnAB(0.4), heading: 180, speed: 0 });
+    emitSample({ ...pointOnAB(0.39), heading: 180, speed: 1 });
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    // Un relevé à contre-sens puis un cap réaligné réinitialise la confirmation.
+    emitSample({ ...pointOnAB(0.38), heading: 180, speed: 10 });
+    emitSample({ ...pointOnAB(0.37), heading: 0, speed: 10 });
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    // Un simple écart de 90° (virage) ne déclenche pas de recalcul.
+    emitSample({ ...pointOnAB(0.36), heading: 90, speed: 10 });
+    emitSample({ ...pointOnAB(0.35), heading: 90, speed: 10 });
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    // Deux relevés consécutifs à contre-sens déclenchent le recalcul.
+    emitSample({ ...pointOnAB(0.34), heading: 180, speed: 10 });
+    emitSample({ ...pointOnAB(0.33), heading: 180, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+  });
+
+  it('respecte l’échec et la temporisation du recalcul sur contresens', async () => {
+    const { navigation, calculateRoute, emitSample, advanceTime, pointOnAB, start } = setup();
+    calculateRoute.mockRejectedValue(
+      new RoutingApiError(fr.routing.errorTimeout, 'timeout', 504),
+    );
+    start();
+
+    emitSample({ ...pointOnAB(0.5), heading: 180, speed: 10 });
+    emitSample({ ...pointOnAB(0.45), heading: 180, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    await flushPromises();
+
+    expect(navigation.status.value).toBe('navigating');
+    expect(navigation.route.value).toEqual(route);
+    expect(navigation.rerouteError.value).toBe(fr.routing.errorTimeout);
+    expect(navigation.rerouteCount.value).toBe(0);
+
+    // Pendant la temporisation, aucun nouvel appel malgré un cap toujours opposé.
+    emitSample({ ...pointOnAB(0.4), heading: 180, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+
+    advanceTime(4000);
+    emitSample({ ...pointOnAB(0.35), heading: 180, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(2);
+    await flushPromises();
+  });
+
   it('force traffic=false pour les profils non motorisés lors du recalcul', async () => {
     const { calculateRoute, emitSample, context, start } = setup({
       context: { profile: 'bicycle', traffic: true },
@@ -726,7 +818,7 @@ describe('useNavigation', () => {
   it('simule une navigation complète sans GPS réel, sans persistance, jusqu’à l’arrivée', () => {
     vi.useFakeTimers();
     const { raw, navigationStorage } = createTestStorage();
-    const { navigation, watchPosition, voice, wakeLock, advanceTime } = setup({
+    const { navigation, watchPosition, voice, wakeLock, calculateRoute, advanceTime } = setup({
       storage: navigationStorage,
       simulationTimeScale: 10,
       simulationTickMs: 200,
@@ -775,6 +867,7 @@ describe('useNavigation', () => {
     expect(navigation.speedMetersPerSecond.value).not.toBeNull();
     expect(navigation.progress.value?.distanceFromRouteMeters).toBeLessThan(1);
     expect(watchPosition).not.toHaveBeenCalled();
+    expect(calculateRoute, 'aucun recalcul réseau pendant la simulation').not.toHaveBeenCalled();
     expect(raw.getItem(NAVIGATION_STORAGE_KEY)).toBeNull();
     expect(wakeLock.acquire).toHaveBeenCalledTimes(1);
     expect(wakeLock.release).toHaveBeenCalledTimes(1);

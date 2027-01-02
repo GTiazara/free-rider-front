@@ -13,6 +13,13 @@ export const EARTH_RADIUS_METERS = 6371000;
 export const DEFAULT_OFF_ROUTE_THRESHOLD_METERS = 45;
 export const DEFAULT_ARRIVAL_THRESHOLD_METERS = 25;
 export const DEFAULT_ARRIVAL_OVERSHOOT_METERS = 1000;
+// Sens inverse : cap à plus de 135° de la direction de l'itinéraire (demi-tour
+// ou contre-sens franc), confirmé à vitesse exploitable pour éviter les faux
+// positifs à l'arrêt ou lors d'un simple virage à angle droit.
+export const DEFAULT_WRONG_WAY_ANGLE_DEGREES = 135;
+export const DEFAULT_WRONG_WAY_MIN_SPEED_METERS_PER_SECOND = 2;
+// Cohérence de direction affichée : écart considéré comme aligné jusqu'à 45°.
+export const DEFAULT_DIRECTION_ALIGNED_MAX_DEGREES = 45;
 export const VOICE_FAR_THRESHOLD_METERS = 500;
 export const VOICE_NEAR_THRESHOLD_METERS = 200;
 export const VOICE_NOW_THRESHOLD_METERS = 50;
@@ -59,6 +66,8 @@ export interface NavigationState {
   distanceToNextStepMeters: number;
   /** Limitation de vitesse de la portion de route courante (km/h), repli étape. */
   speedLimitKmh?: number | null;
+  /** Direction de l'itinéraire (cap du segment courant) pour comparer le cap. */
+  routeBearingDegrees: number | null;
   offRoute: boolean;
   arrived: boolean;
   routeLengthMeters: number;
@@ -244,6 +253,152 @@ export function bearingDegrees(a: MapCoords, b: MapCoords): number {
   const x =
     Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
   return normalizeBearing((Math.atan2(y, x) * 180) / Math.PI);
+}
+
+/** Écart angulaire minimal dans [0, 180] entre deux caps en degrés. */
+export function angularDistanceDegrees(a: number, b: number): number {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return Number.NaN;
+  return Math.abs((((a - b) % 360) + 540) % 360 - 180);
+}
+
+/**
+ * Cap du segment d'itinéraire contenant la position (`geometry[i] → geometry[i+1]`).
+ * Retourne null pour un index invalide ou un segment dégénéré.
+ */
+export function resolveRouteBearingAtSegment(
+  geometry: readonly MapCoords[],
+  segmentIndex: number,
+): number | null {
+  if (!Array.isArray(geometry) || geometry.length < 2) return null;
+  if (
+    !Number.isInteger(segmentIndex) ||
+    segmentIndex < 0 ||
+    segmentIndex >= geometry.length - 1
+  ) {
+    return null;
+  }
+  const start = geometry[segmentIndex];
+  const end = geometry[segmentIndex + 1];
+  if (!isValidCoords(start) || !isValidCoords(end)) return null;
+  if (haversineDistanceMeters(start, end) < 0.01) return null;
+  return bearingDegrees(start, end);
+}
+
+export interface WrongWayOptions {
+  angleThresholdDegrees?: number;
+  minSpeedMetersPerSecond?: number;
+}
+
+/**
+ * Indique si le cap de l'utilisateur est à contre-sens de l'itinéraire.
+ * Exige un cap, une direction d'itinéraire et une vitesse exploitables ; un
+ * utilisateur à l'arrêt (cap GPS arbitraire) n'est jamais considéré à contresens.
+ */
+export function isWrongWayHeading(
+  routeBearingDegrees: number | null | undefined,
+  headingDegrees: number | null | undefined,
+  speedMetersPerSecond: number | null | undefined,
+  options: WrongWayOptions = {},
+): boolean {
+  if (
+    typeof routeBearingDegrees !== 'number' ||
+    !Number.isFinite(routeBearingDegrees) ||
+    typeof headingDegrees !== 'number' ||
+    !Number.isFinite(headingDegrees) ||
+    typeof speedMetersPerSecond !== 'number' ||
+    !Number.isFinite(speedMetersPerSecond)
+  ) {
+    return false;
+  }
+  const minSpeed = Math.max(
+    0,
+    options.minSpeedMetersPerSecond ?? DEFAULT_WRONG_WAY_MIN_SPEED_METERS_PER_SECOND,
+  );
+  if (speedMetersPerSecond < minSpeed) return false;
+  const threshold = Math.min(
+    180,
+    Math.max(90, options.angleThresholdDegrees ?? DEFAULT_WRONG_WAY_ANGLE_DEGREES),
+  );
+  return angularDistanceDegrees(headingDegrees, routeBearingDegrees) >= threshold;
+}
+
+export type DirectionCoherenceStatus = 'unknown' | 'aligned' | 'deviating' | 'wrong-way';
+
+export interface DirectionCoherenceInput {
+  headingDegrees?: number | null;
+  routeBearingDegrees?: number | null;
+  mapBearingDegrees?: number | null;
+  speedMetersPerSecond?: number | null;
+}
+
+export interface DirectionCoherenceOptions {
+  alignedMaxDegrees?: number;
+  wrongWayMinDegrees?: number;
+  wrongWayMinSpeedMetersPerSecond?: number;
+}
+
+export interface DirectionCoherence {
+  status: DirectionCoherenceStatus;
+  /** Écart angulaire minimal dans [0, 180] entre cap utilisateur et itinéraire. */
+  angleDegrees: number | null;
+  /** Orientation de la flèche utilisateur dans le repère de la carte (0° = haut). */
+  userArrowDegrees: number | null;
+  /** Orientation de la flèche de l'itinéraire dans le repère de la carte. */
+  routeArrowDegrees: number | null;
+}
+
+/**
+ * Résume la cohérence entre la direction prise par l'utilisateur et la
+ * direction recommandée par l'itinéraire, avec des flèches exprimées dans le
+ * repère de la carte (rotation par le bearing courant).
+ */
+export function resolveDirectionCoherence(
+  input: DirectionCoherenceInput,
+  options: DirectionCoherenceOptions = {},
+): DirectionCoherence {
+  const heading = input.headingDegrees;
+  const routeBearing = input.routeBearingDegrees;
+  if (
+    typeof heading !== 'number' ||
+    !Number.isFinite(heading) ||
+    typeof routeBearing !== 'number' ||
+    !Number.isFinite(routeBearing)
+  ) {
+    return {
+      status: 'unknown',
+      angleDegrees: null,
+      userArrowDegrees: null,
+      routeArrowDegrees: null,
+    };
+  }
+  const mapBearing =
+    typeof input.mapBearingDegrees === 'number' && Number.isFinite(input.mapBearingDegrees)
+      ? input.mapBearingDegrees
+      : 0;
+  const angleDegrees = angularDistanceDegrees(heading, routeBearing);
+  const alignedMax = Math.min(
+    180,
+    Math.max(0, options.alignedMaxDegrees ?? DEFAULT_DIRECTION_ALIGNED_MAX_DEGREES),
+  );
+  const wrongWayMin = Math.min(
+    180,
+    Math.max(90, options.wrongWayMinDegrees ?? DEFAULT_WRONG_WAY_ANGLE_DEGREES),
+  );
+  const wrongWay = isWrongWayHeading(routeBearing, heading, input.speedMetersPerSecond, {
+    angleThresholdDegrees: wrongWayMin,
+    minSpeedMetersPerSecond: options.wrongWayMinSpeedMetersPerSecond,
+  });
+  const status: DirectionCoherenceStatus = wrongWay
+    ? 'wrong-way'
+    : angleDegrees <= alignedMax
+      ? 'aligned'
+      : 'deviating';
+  return {
+    status,
+    angleDegrees,
+    userArrowDegrees: normalizeBearing(heading - mapBearing),
+    routeArrowDegrees: normalizeBearing(routeBearing - mapBearing),
+  };
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -591,6 +746,7 @@ function createNeutralState(
     nextStep: next,
     distanceToNextStepMeters: 0,
     speedLimitKmh: normalizeSpeedLimitKmh(first?.speedLimitKmh),
+    routeBearingDegrees: null,
     offRoute: false,
     arrived: false,
     routeLengthMeters: 0,
@@ -701,6 +857,7 @@ export function computeNavigationState(
       projection.segmentIndex,
       geometryLength,
     ),
+    routeBearingDegrees: resolveRouteBearingAtSegment(geometry, projection.segmentIndex),
     offRoute,
     arrived,
     routeLengthMeters,

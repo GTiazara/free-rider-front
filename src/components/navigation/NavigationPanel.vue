@@ -13,7 +13,11 @@ import {
 } from 'lucide-vue-next';
 import type { NavigationGpsError, NavigationStatus } from '@/composables/useNavigation';
 import { fr } from '@/i18n/fr';
-import { isOverspeeding, type NavigationState } from '@/utils/navigation';
+import {
+  isOverspeeding,
+  resolveDirectionCoherence,
+  type NavigationState,
+} from '@/utils/navigation';
 import {
   normalizeSimulationTimeScale,
   SIMULATION_TIME_SCALE_OPTIONS,
@@ -23,6 +27,8 @@ import { formatDistance, formatDuration, formatEta, formatSpeedKmh } from '@/uti
 const props = defineProps<{
   status: NavigationStatus;
   progress: NavigationState | null;
+  heading?: number | null;
+  mapBearing?: number | null;
   speedMetersPerSecond: number | null;
   destinationLabel: string;
   routeDistanceMeters: number;
@@ -95,6 +101,49 @@ const overspeedText = computed(() => {
   return fr.navigation.overspeedWarning
     .replace('{speed}', String(speedKmh))
     .replace('{limit}', String(speedLimitKmh.value ?? 0));
+});
+const directionCoherence = computed(() =>
+  resolveDirectionCoherence({
+    headingDegrees: props.heading,
+    routeBearingDegrees: props.progress?.routeBearingDegrees,
+    mapBearingDegrees: props.mapBearing,
+    speedMetersPerSecond: props.speedMetersPerSecond,
+  }),
+);
+const coherenceStatusLabel = computed(() => {
+  const d = fr.navigation.directionCoherence;
+  switch (directionCoherence.value.status) {
+    case 'aligned':
+      return d.statusAligned;
+    case 'deviating':
+      return d.statusDeviating;
+    case 'wrong-way':
+      return d.statusWrongWay;
+    default:
+      return d.statusUnknown;
+  }
+});
+const coherenceAngleLabel = computed(() => {
+  const angle = directionCoherence.value.angleDegrees;
+  return angle === null || !Number.isFinite(angle) ? '' : `${Math.round(angle)}°`;
+});
+const coherenceAriaLabel = computed(() => {
+  const d = fr.navigation.directionCoherence;
+  const coherence = directionCoherence.value;
+  const angle = String(
+    coherence.angleDegrees === null || !Number.isFinite(coherence.angleDegrees)
+      ? 0
+      : Math.round(coherence.angleDegrees),
+  );
+  const summary =
+    coherence.status === 'aligned'
+      ? d.summaryAligned
+      : coherence.status === 'deviating'
+        ? d.summaryDeviating
+        : coherence.status === 'wrong-way'
+          ? d.summaryWrongWay
+          : d.summaryUnknown;
+  return `${d.label} : ${summary.replace('{angle}', angle)}`;
 });
 const etaText = computed(() => formatEta(remainingDurationSeconds.value));
 const showGpsError = computed(() => props.gpsError !== null);
@@ -327,6 +376,29 @@ function handleSimulationTimeScaleChange(event: Event) {
               {{ props.destinationLabel }}
             </p>
 
+            <div
+              class="nav-coherence-detail"
+              :class="`nav-coherence--${directionCoherence.status}`"
+            >
+              <span class="nav-metric-label">{{ fr.navigation.directionCoherence.label }}</span>
+              <span class="nav-coherence-detail-value">
+                <span class="nav-coherence-detail-status">{{ coherenceStatusLabel }}</span>
+                <span v-if="coherenceAngleLabel" class="nav-coherence-detail-angle">
+                  · {{ coherenceAngleLabel }}
+                </span>
+              </span>
+              <span class="nav-coherence-legend" aria-hidden="true">
+                <span class="nav-coherence-legend-item">
+                  <i class="nav-coherence-swatch nav-coherence-swatch--user" />
+                  {{ fr.navigation.directionCoherence.userLegend }}
+                </span>
+                <span class="nav-coherence-legend-item">
+                  <i class="nav-coherence-swatch nav-coherence-swatch--route" />
+                  {{ fr.navigation.directionCoherence.routeLegend }}
+                </span>
+              </span>
+            </div>
+
             <button type="button" class="btn btn-secondary btn-sm nav-stop-btn" @click="handleStop">
               <Square :size="12" aria-hidden="true" />
               <span>{{ fr.navigation.stop }}</span>
@@ -334,6 +406,46 @@ function handleSimulationTimeScaleChange(event: Event) {
           </section>
 
           <div class="hud-card nav-bar nav-summary">
+            <div
+              class="nav-coherence"
+              :class="`nav-coherence--${directionCoherence.status}`"
+              :data-status="directionCoherence.status"
+              role="img"
+              :aria-label="coherenceAriaLabel"
+              :title="coherenceAriaLabel"
+            >
+              <svg
+                class="nav-coherence-dial"
+                viewBox="0 0 40 40"
+                aria-hidden="true"
+                focusable="false"
+              >
+                <circle class="nav-coherence-ring" cx="20" cy="20" r="18.4" />
+                <g
+                  v-if="directionCoherence.routeArrowDegrees !== null"
+                  class="nav-coherence-route"
+                  :style="{ transform: `rotate(${directionCoherence.routeArrowDegrees}deg)` }"
+                >
+                  <path d="M20 32 V8" />
+                  <path d="M14.5 13.5 L20 7.5 L25.5 13.5" />
+                </g>
+                <g
+                  v-if="directionCoherence.userArrowDegrees !== null"
+                  class="nav-coherence-user"
+                  :style="{ transform: `rotate(${directionCoherence.userArrowDegrees}deg)` }"
+                >
+                  <path d="M20 8 L24.8 22 L20 19.6 L15.2 22 Z" />
+                </g>
+                <circle
+                  v-if="directionCoherence.status === 'unknown'"
+                  class="nav-coherence-idle"
+                  cx="20"
+                  cy="20"
+                  r="2.4"
+                />
+              </svg>
+            </div>
+
             <div class="nav-metric nav-time-metric">
               <span class="nav-metric-label">{{ fr.navigation.remainingDurationLabel }}</span>
               <span class="nav-metric-value nav-remaining-duration">
@@ -564,6 +676,144 @@ function handleSimulationTimeScaleChange(event: Event) {
   max-width: 100%;
   padding: 6px 7px 6px 12px;
   border-radius: 16px;
+}
+
+/* Indicateur léger de cohérence : cap utilisateur (flèche pleine) et
+   direction recommandée par l'itinéraire (flèche fine) dans le repère carte. */
+.nav-coherence {
+  --coherence-color: #94a3b8;
+  --coherence-bg: rgba(255, 255, 255, 0.7);
+  --coherence-border: rgba(148, 163, 184, 0.32);
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: var(--coherence-bg);
+  border: 1px solid var(--coherence-border);
+  color: var(--coherence-color);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  transition:
+    background 0.2s ease,
+    border-color 0.2s ease;
+}
+
+.nav-coherence--aligned {
+  --coherence-color: #0d9488;
+  --coherence-bg: rgba(240, 253, 250, 0.88);
+  --coherence-border: rgba(13, 148, 136, 0.28);
+}
+
+.nav-coherence--deviating {
+  --coherence-color: #d97706;
+  --coherence-bg: rgba(255, 251, 235, 0.9);
+  --coherence-border: rgba(217, 119, 6, 0.3);
+}
+
+.nav-coherence--wrong-way {
+  --coherence-color: #e11d48;
+  --coherence-bg: rgba(255, 241, 242, 0.92);
+  --coherence-border: rgba(225, 29, 72, 0.34);
+}
+
+.nav-coherence-dial {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.nav-coherence-ring {
+  fill: none;
+  stroke: var(--coherence-color);
+  stroke-width: 1.1;
+  opacity: 0.28;
+}
+
+.nav-coherence-route,
+.nav-coherence-user {
+  transform-box: view-box;
+  transform-origin: 20px 20px;
+  transition: transform 0.25s ease;
+}
+
+.nav-coherence-route {
+  color: #64748b;
+}
+
+.nav-coherence-route path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.8;
+}
+
+.nav-coherence-user {
+  color: var(--coherence-color);
+}
+
+.nav-coherence-user path {
+  fill: currentColor;
+}
+
+.nav-coherence-idle {
+  fill: #cbd5e1;
+}
+
+.nav-coherence-detail {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 2px 8px;
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.nav-coherence-detail-value {
+  min-width: 0;
+  font-weight: 750;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-coherence-detail-angle {
+  color: var(--muted);
+  font-weight: 650;
+}
+
+.nav-coherence-legend {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--muted);
+}
+
+.nav-coherence-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nav-coherence-swatch {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  flex-shrink: 0;
+}
+
+.nav-coherence-swatch--user {
+  border-radius: 50%;
+  background: var(--coherence-color, #0d9488);
+}
+
+.nav-coherence-swatch--route {
+  border-radius: 2px;
+  border: 1.5px solid #64748b;
 }
 
 .nav-metric {
@@ -839,6 +1089,11 @@ function handleSimulationTimeScaleChange(event: Event) {
   .nav-speed-limit--exceeded {
     animation: none;
   }
+
+  .nav-coherence-route,
+  .nav-coherence-user {
+    transition: none;
+  }
 }
 
 @media (max-width: 767px) {
@@ -896,6 +1151,11 @@ function handleSimulationTimeScaleChange(event: Event) {
   .nav-dial-toggle {
     width: 42px;
     height: 42px;
+  }
+
+  .nav-coherence {
+    width: 38px;
+    height: 38px;
   }
 
   .nav-notices {

@@ -887,6 +887,8 @@ onBeforeUnmount(() => {
           <NavigationPanel
             :status="navigation.status.value"
             :progress="navigation.progress.value"
+            :heading="navigation.heading.value"
+            :map-bearing="bearing"
             :speed-meters-per-second="navigation.speedMetersPerSecond.value"
             :destination-label="navigationDestinationLabel"
             :route-distance-meters="navigation.route.value?.distanceMeters ?? 0"

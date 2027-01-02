@@ -176,6 +176,16 @@ interface MockCoords {
   lon: number;
 }
 
+function bearingDegrees(a: MockCoords, b: MockCoords): number {
+  const lat1 = toRadians(a.lat);
+  const lat2 = toRadians(b.lat);
+  const dLon = toRadians(b.lon - a.lon);
+  const y = Math.sin(dLon) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+  return ((((Math.atan2(y, x) * 180) / Math.PI) % 360) + 360) % 360;
+}
+
 const DESTINATION_LYON: MockCoords = { lat: 45.75781, lon: 4.83201 };
 
 function primaryMidpoint(from: MockCoords, to: MockCoords): MockCoords {
@@ -916,8 +926,8 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await expect(dock).toBeVisible();
     await expect(tabBar).toBeVisible();
     await expect(visibleVersion).toBeVisible();
-    await expect(visibleVersion).toContainText('v0.5.0');
-    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.5.0');
+    await expect(visibleVersion).toContainText('v0.5.1');
+    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.5.1');
     await expect(hiddenVersion).toBeHidden();
     await assertInsideViewport(page, visibleVersion, 'Version de l’application');
 
@@ -1668,6 +1678,145 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
   });
 
+  test('recalcule en temps réel après un demi-tour ou un sens inverse sur l’itinéraire', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const to = DESTINATION_LYON;
+    const mid = primaryMidpoint(from, to);
+    const routeHeading = bearingDegrees(from, mid);
+    const wrongWayHeading = (routeHeading + 180) % 360;
+
+    // Cap aligné sur la direction de l'itinéraire : aucun recalcul.
+    const aligned = interpolate(from, mid, 0.4);
+    await emitGeo(page, { ...aligned, heading: routeHeading, speed: 10 });
+    await expect(page.locator('.nav-speed')).toContainText('36 km/h');
+    await page.waitForTimeout(400);
+    expect(requests, 'aucun recalcul lorsque le cap suit la route').toHaveLength(1);
+
+    // Demi-tour sur le même tracé : un premier relevé ne déclenche pas de recalcul.
+    const uTurnFirst = interpolate(from, mid, 0.32);
+    await emitGeo(page, { ...uTurnFirst, heading: wrongWayHeading, speed: 10 });
+    await page.waitForTimeout(400);
+    expect(requests, 'premier relevé à contre-sens sans recalcul immédiat').toHaveLength(1);
+
+    // Deuxième relevé consécutif à contre-sens (toujours sur le tracé) : recalcul immédiat.
+    const uTurnSecond = interpolate(from, mid, 0.24);
+    await emitGeo(page, { ...uTurnSecond, heading: wrongWayHeading, speed: 10 });
+    await expect.poll(() => requests.length).toBe(2);
+    const reroute = requests[1];
+    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(uTurnSecond.lat, 7);
+    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(uTurnSecond.lon, 7);
+    expect(reroute.searchParams.get('toLat')).toBe('45.75781');
+    expect(reroute.searchParams.get('toLon')).toBe('4.83201');
+    expect(reroute.searchParams.get('profile')).toBe('car');
+    expect(reroute.searchParams.get('alternatives')).toBe('0');
+    expect(reroute.searchParams.get('traffic')).toBe('false');
+
+    await expect(page.locator('.nav-notice-info')).toContainText('Itinéraire recalculé.');
+    await expect(page.locator('.nav-reroute-error')).toHaveCount(0);
+    const afterReroute = await readGeoMock(page);
+    expect(afterReroute.speech.at(-1)).toContain('Itinéraire recalculé.');
+    expect(afterReroute.speech.at(-1)).toContain(MOCK_STREET_START);
+
+    await page.waitForTimeout(900);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-wrong-way.png`,
+    });
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('affiche la cohérence entre le cap utilisateur et la direction de l’itinéraire', async ({ page }, testInfo) => {
+    test.setTimeout(90_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const to = DESTINATION_LYON;
+    const mid = primaryMidpoint(from, to);
+    const routeHeading = bearingDegrees(from, mid);
+    const indicator = page.locator('.nav-summary .nav-coherence');
+    await expect(indicator).toBeVisible();
+    await expect(indicator).toHaveAttribute('role', 'img');
+
+    // Cap aligné : flèche utilisateur dans le sens de l'itinéraire.
+    await emitGeo(page, { ...from, heading: routeHeading, speed: 10 });
+    await expect(indicator).toHaveAttribute('data-status', 'aligned');
+    await expect(indicator).toHaveAttribute(
+      'aria-label',
+      /Cap : Direction alignée avec l’itinéraire/,
+    );
+    await expect(indicator.locator('.nav-coherence-route')).toBeVisible();
+    await expect(indicator.locator('.nav-coherence-user')).toBeVisible();
+    expect(requests, 'aucun recalcul sur un cap aligné').toHaveLength(1);
+
+    // Cap décalé de 70° : visualisation d'un écart, sans recalcul.
+    const deviatingHeading = (routeHeading + 70) % 360;
+    await emitGeo(page, { ...from, heading: deviatingHeading, speed: 10 });
+    await expect(indicator).toHaveAttribute('data-status', 'deviating');
+    await expect(indicator).toHaveAttribute(
+      'aria-label',
+      /Cap : Direction décalée de 70° par rapport à l’itinéraire\./,
+    );
+    expect(requests, 'aucun recalcul sur un simple écart').toHaveLength(1);
+
+    // Cap opposé à vitesse exploitable : contresens signalé visuellement.
+    const wrongWayHeading = (routeHeading + 180) % 360;
+    await emitGeo(page, { ...from, heading: wrongWayHeading, speed: 10 });
+    await expect(indicator).toHaveAttribute('data-status', 'wrong-way');
+    await expect(indicator).toHaveAttribute(
+      'aria-label',
+      /Cap : Direction opposée à l’itinéraire \(écart 180°\)\./,
+    );
+    expect(requests, 'premier relevé à contre-sens sans recalcul immédiat').toHaveLength(1);
+
+    await page.waitForTimeout(900);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-direction.png`,
+    });
+
+    // Le détail (speed-dial) reprend le statut, l'angle et la légende des deux flèches.
+    await page.locator('.nav-dial-toggle').click();
+    await expect(page.locator('.nav-coherence-detail-status')).toHaveText('Contresens');
+    await expect(page.locator('.nav-coherence-detail-angle')).toContainText('180°');
+    const legend = page.locator('.nav-coherence-legend');
+    await expect(legend).toContainText('Vous');
+    await expect(legend).toContainText('Itinéraire');
+    await assertNavigationLayout(page, { dialOpen: true });
+    await page.locator('.nav-dial-toggle').click();
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
   test('suit la progression GPS, les annonces vocales, le mode muet et l’arrivée', async ({ page }, testInfo) => {
     test.setTimeout(60_000);
     const pageErrors: string[] = [];
@@ -2309,7 +2458,7 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
 
     const from = parseCoords(requests[0]);
     const base = Date.now();
-    await emitGeo(page, { lat: from.lat, lon: from.lon, heading: 100, speed: 10, timestamp: base });
+    await emitGeo(page, { lat: from.lat, lon: from.lon, heading: 280, speed: 10, timestamp: base });
     await expect(page.locator('.nav-speed')).toContainText('36 km/h');
 
     const limitBadge = page.locator('.nav-speed-limit');
@@ -2324,7 +2473,7 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await emitGeo(page, {
       lat: from.lat,
       lon: from.lon,
-      heading: 100,
+      heading: 280,
       speed: 20,
       timestamp: base + 1000,
     });
@@ -2345,7 +2494,7 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await emitGeo(page, {
       lat: from.lat,
       lon: from.lon,
-      heading: 100,
+      heading: 280,
       speed: 15,
       timestamp: base + 2000,
     });

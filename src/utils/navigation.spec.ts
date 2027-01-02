@@ -3,6 +3,7 @@ import { fr } from '@/i18n/fr';
 import type { MapCoords } from '@/types/geo';
 import type { RouteStep } from '@/types/routing';
 import {
+  angularDistanceDegrees,
   bearingDegrees,
   buildStartInstruction,
   buildVoiceInstructionText,
@@ -16,12 +17,15 @@ import {
   isGpsSampleStaleByAge,
   isOverspeeding,
   isPlausibleGpsMove,
+  isWrongWayHeading,
   normalizeBearing,
   projectOnRoute,
   normalizeRouteSpeedLimits,
   resolveCurrentSpeedLimitKmh,
+  resolveDirectionCoherence,
   resolveNavigationSteps,
   resolveNavigationHeading,
+  resolveRouteBearingAtSegment,
   sanitizeGpsAccuracyMeters,
   sanitizeGpsSpeedMetersPerSecond,
   selectVoiceAnnouncement,
@@ -380,6 +384,7 @@ describe('annonces vocales', () => {
       currentStep: step0,
       nextStep: step1,
       distanceToNextStepMeters: 600,
+      routeBearingDegrees: null,
       offRoute: false,
       arrived: false,
       routeLengthMeters: 1000,
@@ -514,6 +519,180 @@ describe('résolution du cap de navigation', () => {
   it('ne réinitialise jamais le cap à 0°', () => {
     expect(resolveNavigationHeading(null, A, A, null)).toBeNull();
     expect(resolveNavigationHeading(null, null, A, null)).toBeNull();
+  });
+});
+
+describe('détection du sens inverse par rapport à l’itinéraire', () => {
+  it('expose le cap du segment courant dans NavigationState', () => {
+    const onFirstSegment = computeNavigationState(route, { lat: (A.lat + B.lat) / 2, lon: A.lon });
+    expect(onFirstSegment.segmentIndex).toBe(0);
+    expect(onFirstSegment.routeBearingDegrees).toBeCloseTo(0, 1);
+
+    const onSecondSegment = computeNavigationState(route, {
+      lat: B.lat + 0.0001,
+      lon: B.lon + 0.003,
+    });
+    expect(onSecondSegment.segmentIndex).toBe(1);
+    expect(onSecondSegment.routeBearingDegrees).toBeCloseTo(90, 1);
+
+    const invalid = computeNavigationState(route, { lat: Number.NaN, lon: A.lon });
+    expect(invalid.routeBearingDegrees).toBeNull();
+  });
+
+  it('résout le cap d’un segment et rejette les segments invalides ou dégénérés', () => {
+    expect(resolveRouteBearingAtSegment([A, B, C], 0)).toBeCloseTo(0, 1);
+    expect(resolveRouteBearingAtSegment([A, B, C], 1)).toBeCloseTo(90, 1);
+    expect(resolveRouteBearingAtSegment([A, B, C], -1)).toBeNull();
+    expect(resolveRouteBearingAtSegment([A, B, C], 2)).toBeNull();
+    expect(resolveRouteBearingAtSegment([A, B, C], Number.NaN)).toBeNull();
+    expect(resolveRouteBearingAtSegment([A, A], 0)).toBeNull();
+    expect(resolveRouteBearingAtSegment([A, { lat: Number.NaN, lon: A.lon }], 0)).toBeNull();
+    expect(resolveRouteBearingAtSegment([A], 0)).toBeNull();
+  });
+
+  it('compare le cap utilisateur à la direction de l’itinéraire', () => {
+    expect(angularDistanceDegrees(10, 350)).toBeCloseTo(20, 5);
+    expect(angularDistanceDegrees(0, 180)).toBeCloseTo(180, 5);
+    expect(angularDistanceDegrees(Number.NaN, 0)).toBeNaN();
+
+    // Même sens, virage à angle droit ou écart modéré : pas de contre-sens.
+    expect(isWrongWayHeading(0, 0, 10)).toBe(false);
+    expect(isWrongWayHeading(0, 30, 10)).toBe(false);
+    expect(isWrongWayHeading(0, 90, 10)).toBe(false);
+    expect(isWrongWayHeading(0, 134, 10)).toBe(false);
+    // Demi-tour ou sens inverse franc : contre-sens confirmé.
+    expect(isWrongWayHeading(0, 135, 10)).toBe(true);
+    expect(isWrongWayHeading(0, 180, 10)).toBe(true);
+    expect(isWrongWayHeading(170, 350, 10)).toBe(true);
+    expect(isWrongWayHeading(270, 90, 10)).toBe(true);
+  });
+
+  it('ignore un cap opposé sans vitesse exploitable ou avec des données manquantes', () => {
+    expect(isWrongWayHeading(0, 180, 0)).toBe(false);
+    expect(isWrongWayHeading(0, 180, 1.99)).toBe(false);
+    expect(isWrongWayHeading(0, 180, 2)).toBe(true);
+    expect(isWrongWayHeading(0, 180, null)).toBe(false);
+    expect(isWrongWayHeading(0, null, 10)).toBe(false);
+    expect(isWrongWayHeading(null, 180, 10)).toBe(false);
+    expect(isWrongWayHeading(Number.NaN, 180, 10)).toBe(false);
+    expect(isWrongWayHeading(0, Number.NaN, 10)).toBe(false);
+    expect(isWrongWayHeading(0, 180, Number.NaN)).toBe(false);
+  });
+
+  it('accepte des seuils d’angle et de vitesse configurables', () => {
+    expect(isWrongWayHeading(0, 150, 10, { angleThresholdDegrees: 160 })).toBe(false);
+    expect(isWrongWayHeading(0, 150, 10, { angleThresholdDegrees: 140 })).toBe(true);
+    expect(isWrongWayHeading(0, 180, 9, { minSpeedMetersPerSecond: 10 })).toBe(false);
+    expect(isWrongWayHeading(0, 180, 10, { minSpeedMetersPerSecond: 10 })).toBe(true);
+  });
+});
+
+describe('cohérence entre cap utilisateur et direction de l’itinéraire', () => {
+  it('signale une cohérence inconnue sans cap valide ou sans position sur la route', () => {
+    for (const input of [
+      {},
+      { headingDegrees: null, routeBearingDegrees: 0 },
+      { headingDegrees: 20, routeBearingDegrees: null },
+      { headingDegrees: Number.NaN, routeBearingDegrees: 0 },
+      { headingDegrees: 20, routeBearingDegrees: Number.POSITIVE_INFINITY },
+    ]) {
+      expect(resolveDirectionCoherence(input)).toEqual({
+        status: 'unknown',
+        angleDegrees: null,
+        userArrowDegrees: null,
+        routeArrowDegrees: null,
+      });
+    }
+  });
+
+  it('qualifie et oriente les flèches alignée, décalée puis à contresens', () => {
+    expect(
+      resolveDirectionCoherence({
+        headingDegrees: 20,
+        routeBearingDegrees: 0,
+        mapBearingDegrees: 0,
+        speedMetersPerSecond: 10,
+      }),
+    ).toEqual({
+      status: 'aligned',
+      angleDegrees: 20,
+      userArrowDegrees: 20,
+      routeArrowDegrees: 0,
+    });
+
+    const deviating = resolveDirectionCoherence({
+      headingDegrees: 90,
+      routeBearingDegrees: 0,
+      speedMetersPerSecond: 10,
+    });
+    expect(deviating.status).toBe('deviating');
+    expect(deviating.angleDegrees).toBeCloseTo(90, 5);
+
+    const wrongWay = resolveDirectionCoherence({
+      headingDegrees: 180,
+      routeBearingDegrees: 0,
+      speedMetersPerSecond: 10,
+    });
+    expect(wrongWay.status).toBe('wrong-way');
+    expect(wrongWay.angleDegrees).toBeCloseTo(180, 5);
+
+    // À l'arrêt, le cap n'est pas fiable : jamais signalé à contresens.
+    expect(
+      resolveDirectionCoherence({
+        headingDegrees: 180,
+        routeBearingDegrees: 0,
+        speedMetersPerSecond: 1,
+      }).status,
+    ).toBe('deviating');
+    expect(
+      resolveDirectionCoherence({
+        headingDegrees: 180,
+        routeBearingDegrees: 0,
+        speedMetersPerSecond: null,
+      }).status,
+    ).toBe('deviating');
+  });
+
+  it('oriente les flèches dans le repère de la carte et applique les seuils configurables', () => {
+    const rotated = resolveDirectionCoherence({
+      headingDegrees: 100,
+      routeBearingDegrees: 80,
+      mapBearingDegrees: 90,
+      speedMetersPerSecond: 10,
+    });
+    expect(rotated).toMatchObject({
+      status: 'aligned',
+      userArrowDegrees: 10,
+      routeArrowDegrees: 350,
+    });
+    expect(rotated.angleDegrees).toBeCloseTo(20, 5);
+
+    // Bearing carte non fini : repli sur le nord, orientation absolue.
+    expect(
+      resolveDirectionCoherence({
+        headingDegrees: 190,
+        routeBearingDegrees: 10,
+        mapBearingDegrees: Number.NaN,
+        speedMetersPerSecond: 10,
+      }),
+    ).toMatchObject({
+      status: 'wrong-way',
+      userArrowDegrees: 190,
+      routeArrowDegrees: 10,
+    });
+
+    expect(
+      resolveDirectionCoherence(
+        { headingDegrees: 60, routeBearingDegrees: 0, speedMetersPerSecond: 10 },
+        { alignedMaxDegrees: 30 },
+      ).status,
+    ).toBe('deviating');
+    expect(
+      resolveDirectionCoherence(
+        { headingDegrees: 120, routeBearingDegrees: 0, speedMetersPerSecond: 10 },
+        { wrongWayMinDegrees: 110 },
+      ).status,
+    ).toBe('wrong-way');
   });
 });
 

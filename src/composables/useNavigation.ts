@@ -34,6 +34,7 @@ import {
   isGpsSampleOutOfOrder,
   isGpsSampleStaleByAge,
   isPlausibleGpsMove,
+  isWrongWayHeading,
   MAX_GPS_ACCURACY_METERS,
   resolveNavigationHeading,
   sanitizeGpsAccuracyMeters,
@@ -73,6 +74,9 @@ export interface UseNavigationOptions {
   now?: () => number;
   offRouteThresholdMeters?: number;
   offRouteConfirmations?: number;
+  wrongWayConfirmations?: number;
+  wrongWayAngleDegrees?: number;
+  wrongWayMinSpeedMetersPerSecond?: number;
   arrivalThresholdMeters?: number;
   rerouteCooldownMs?: number;
   gpsStaleTimeoutMs?: number;
@@ -102,6 +106,7 @@ export function useNavigation(options: UseNavigationOptions) {
   const offRouteThreshold = options.offRouteThresholdMeters ?? DEFAULT_OFF_ROUTE_THRESHOLD_METERS;
   const arrivalThreshold = options.arrivalThresholdMeters ?? DEFAULT_ARRIVAL_THRESHOLD_METERS;
   const offRouteConfirmations = Math.max(1, Math.trunc(options.offRouteConfirmations ?? 2));
+  const wrongWayConfirmations = Math.max(1, Math.trunc(options.wrongWayConfirmations ?? 2));
   const rerouteCooldownMs = Math.max(0, options.rerouteCooldownMs ?? 4000);
   const gpsStaleTimeoutMs = Math.max(50, options.gpsStaleTimeoutMs ?? GPS_STALE_TIMEOUT_MS);
   const baseSimulationTimeScale = normalizeSimulationTimeScale(options.simulationTimeScale);
@@ -137,6 +142,7 @@ export function useNavigation(options: UseNavigationOptions) {
   let watchHandle: GeolocationWatchHandle | null = null;
   let voiceState: VoiceAnnouncementState = createVoiceAnnouncementState();
   let offRouteStreak = 0;
+  let wrongWayStreak = 0;
   let lastRerouteAt = Number.NEGATIVE_INFINITY;
   let rerouteInFlight = false;
   let runToken = 0;
@@ -397,7 +403,10 @@ export function useNavigation(options: UseNavigationOptions) {
     evaluateNavigation(nextPosition);
   }
 
-  function evaluateNavigation(currentPosition: MapCoords) {
+  function evaluateNavigation(
+    currentPosition: MapCoords,
+    evaluation: { skipWrongWay?: boolean } = {},
+  ) {
     const currentRoute = route.value;
     if (!currentRoute) return;
 
@@ -418,6 +427,7 @@ export function useNavigation(options: UseNavigationOptions) {
         runToken += 1;
         rerouteInFlight = false;
         status.value = 'arrived';
+        wrongWayStreak = 0;
         notice.value = '';
         rerouteError.value = '';
         stopWatch();
@@ -445,7 +455,32 @@ export function useNavigation(options: UseNavigationOptions) {
       offRouteStreak = 0;
     }
 
-    if (offRouteStreak >= offRouteConfirmations) {
+    // Comparaison du cap utilisateur avec la direction courante de l'itinéraire :
+    // un demi-tour ou un contre-sens sur le même tracé ne sort pas du corridor
+    // (distance ~0) mais déclenche un recalcul après confirmation.
+    const wrongWay =
+      !evaluation.skipWrongWay &&
+      !nextProgress.offRoute &&
+      nextProgress.routeBearingDegrees !== null &&
+      isWrongWayHeading(
+        nextProgress.routeBearingDegrees,
+        heading.value,
+        speedMetersPerSecond.value,
+        {
+          angleThresholdDegrees: options.wrongWayAngleDegrees,
+          minSpeedMetersPerSecond: options.wrongWayMinSpeedMetersPerSecond,
+        },
+      );
+    if (wrongWay) {
+      wrongWayStreak += 1;
+    } else {
+      wrongWayStreak = 0;
+    }
+
+    if (
+      offRouteStreak >= offRouteConfirmations ||
+      wrongWayStreak >= wrongWayConfirmations
+    ) {
       void triggerReroute();
     }
   }
@@ -500,13 +535,16 @@ export function useNavigation(options: UseNavigationOptions) {
       rerouteInFlight = false;
       status.value = 'navigating';
       offRouteStreak = 0;
+      wrongWayStreak = 0;
       rerouteError.value = '';
       notice.value = fr.navigation.rerouted;
       voiceState = createVoiceAnnouncementState(true);
       persist();
       speak(`${fr.navigation.voice.rerouted} ${buildStartInstruction(nextRoute)}`);
       if (position.value) {
-        evaluateNavigation(position.value);
+        // Le cap courant peut être hérité de l'ancien itinéraire : on laisse le
+        // prochain relevé GPS confirmer un éventuel contre-sens sur le nouveau.
+        evaluateNavigation(position.value, { skipWrongWay: true });
       }
     } catch (error) {
       if (token !== runToken) return;
@@ -541,6 +579,7 @@ export function useNavigation(options: UseNavigationOptions) {
     rerouteError.value = '';
     rerouteCount.value = 0;
     offRouteStreak = 0;
+    wrongWayStreak = 0;
     lastRerouteAt = Number.NEGATIVE_INFINITY;
     rerouteInFlight = false;
     lastAcceptedTimestamp = null;
@@ -618,6 +657,7 @@ export function useNavigation(options: UseNavigationOptions) {
     notice.value = '';
     rerouteError.value = '';
     offRouteStreak = 0;
+    wrongWayStreak = 0;
     lastRerouteAt = Number.NEGATIVE_INFINITY;
     rerouteInFlight = false;
     lastAcceptedTimestamp = null;
@@ -656,6 +696,7 @@ export function useNavigation(options: UseNavigationOptions) {
     rerouteError.value = '';
     rerouteCount.value = 0;
     offRouteStreak = 0;
+    wrongWayStreak = 0;
     lastRerouteAt = Number.NEGATIVE_INFINITY;
     rerouteInFlight = false;
     lastAcceptedTimestamp = null;

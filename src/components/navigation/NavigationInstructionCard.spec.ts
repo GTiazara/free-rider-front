@@ -58,6 +58,7 @@ function makeProgress(overrides: Partial<NavigationState> = {}): NavigationState
     currentStep: stepCurrent,
     nextStep: stepRight,
     distanceToNextStepMeters: 180,
+    routeBearingDegrees: null,
     offRoute: false,
     arrived: false,
     routeLengthMeters: 1000,
