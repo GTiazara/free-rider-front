@@ -1,6 +1,6 @@
 {
   "name": "logposemap-front",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "Application mobile-first Vue 3 + Ionic Vue + Capacitor + MapLibre pour LogPoseMap.",

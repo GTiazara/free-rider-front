@@ -243,6 +243,56 @@ describe('NavigationPanel', () => {
     expect(unknown.find('.nav-coherence-idle').exists()).toBe(true);
   });
 
+  it('propose les cinq styles de marqueur et bascule la perspective avec des contrôles accessibles', async () => {
+    const wrapper = mountPanel();
+    await wrapper.find('.nav-dial-toggle').trigger('click');
+    const controls = wrapper.find('.nav-presentation-controls');
+    expect(controls.exists()).toBe(true);
+
+    const select = controls.find('select');
+    expect(select.exists()).toBe(true);
+    expect(select.attributes('aria-label')).toBe(fr.navigation.markerStyleLabel);
+    expect((select.element as HTMLSelectElement).value).toBe('classic');
+    const options = select.findAll('option');
+    expect(options.map(option => option.attributes('value'))).toEqual([
+      'classic',
+      'car',
+      'motorcycle',
+      'cyclist',
+      'pedestrian',
+    ]);
+    expect(options.map(option => option.text())).toEqual([
+      fr.navigation.markerStyles.classic,
+      fr.navigation.markerStyles.car,
+      fr.navigation.markerStyles.motorcycle,
+      fr.navigation.markerStyles.cyclist,
+      fr.navigation.markerStyles.pedestrian,
+    ]);
+
+    await select.setValue('cyclist');
+    expect(wrapper.emitted('set-marker-style')).toEqual([['cyclist']]);
+
+    const toggle = controls.find('.nav-perspective-toggle');
+    expect(toggle.exists()).toBe(true);
+    expect(toggle.attributes('aria-pressed')).toBe('true');
+    expect(toggle.attributes('aria-label')).toBe(fr.navigation.switchTo2d);
+    expect(toggle.text()).toBe(fr.navigation.perspective3d);
+    await toggle.trigger('click');
+    expect(wrapper.emitted('set-perspective-mode')).toEqual([['2d']]);
+
+    const flat = mountPanel({ markerStyle: 'pedestrian', perspectiveMode: '2d' });
+    await flat.find('.nav-dial-toggle').trigger('click');
+    expect((flat.find('.nav-presentation-field select').element as HTMLSelectElement).value).toBe(
+      'pedestrian',
+    );
+    const flatToggle = flat.find('.nav-perspective-toggle');
+    expect(flatToggle.attributes('aria-pressed')).toBe('false');
+    expect(flatToggle.attributes('aria-label')).toBe(fr.navigation.switchTo3d);
+    expect(flatToggle.text()).toBe(fr.navigation.perspective2d);
+    await flatToggle.trigger('click');
+    expect(flat.emitted('set-perspective-mode')).toEqual([['3d']]);
+  });
+
   it('utilise les valeurs de l\'itinéraire quand aucune progression n\'est encore disponible', () => {
     const wrapper = mountPanel({
       progress: null,

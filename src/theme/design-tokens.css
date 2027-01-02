@@ -262,36 +262,48 @@ button:disabled {
   position: relative;
   display: grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
+  width: 32px;
+  height: 32px;
   border-radius: 999px;
-  background: #0d9488;
-  border: 3px solid #ffffff;
-  box-shadow: 0 0 0 6px rgba(13, 148, 136, 0.22), 0 2px 8px rgba(15, 23, 42, 0.25);
+  background: rgba(14, 165, 233, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.24);
 }
 
 .fr-user-marker-arrow {
-  display: none;
-  width: 36px;
-  height: 36px;
-  background: linear-gradient(180deg, #2dd4bf 0%, #0d9488 55%, #0f766e 100%);
-  clip-path: polygon(50% 2%, 96% 96%, 50% 78%, 4% 96%);
-  filter:
-    drop-shadow(0 0 1px #ffffff) drop-shadow(0 0 1px #ffffff)
-    drop-shadow(0 0 1.5px #ffffff) drop-shadow(0 3px 6px rgba(15, 23, 42, 0.4));
-  transform-origin: 50% 55%;
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  color: #0ea5e9;
+  transform-origin: 50% 50%;
+  filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.36));
+}
+
+.fr-user-marker-arrow svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
 }
 
 .fr-user-marker--navigating {
-  width: 38px;
-  height: 38px;
-  background: transparent;
+  width: 44px;
+  height: 44px;
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.3) 0%, rgba(56, 189, 248, 0.1) 52%, transparent 76%);
   border: none;
-  box-shadow: none;
+  box-shadow: 0 0 18px rgba(56, 189, 248, 0.38);
 }
 
 .fr-user-marker--navigating .fr-user-marker-arrow {
-  display: block;
+  width: 38px;
+  height: 38px;
+  color: #38bdf8;
+  filter:
+    drop-shadow(0 0 1px #ffffff) drop-shadow(0 0 1.5px #ffffff)
+    drop-shadow(0 3px 6px rgba(15, 23, 42, 0.48));
 }
 
 .fr-destination-marker {

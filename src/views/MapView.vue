@@ -24,9 +24,11 @@ import { useAddressSearch } from '@/composables/useAddressSearch';
 import { useMapState } from '@/composables/useMapState';
 import { useMusicPlayer } from '@/composables/useMusicPlayer';
 import { useNavigation } from '@/composables/useNavigation';
+import { useNavigationPresentation } from '@/composables/useNavigationPresentation';
 import { useRoutePlanner } from '@/composables/useRoutePlanner';
 import { APP_VERSION, formatAppVersion } from '@/config/appVersion';
 import { getMapConfig } from '@/config/mapConfig';
+import { resolveNavigationPitch } from '@/utils/navigationPresentation';
 import { fr } from '@/i18n/fr';
 import { createGeocodingClient } from '@/services/geocoding';
 import { createGeolocationAdapter } from '@/services/geolocation';
@@ -109,6 +111,13 @@ const navigation = useNavigation({
   },
 });
 
+const navigationPresentation = useNavigationPresentation();
+const navigationPitch = computed(() =>
+  resolveNavigationPitch(
+    navigation.speedMetersPerSecond.value,
+    navigationPresentation.perspectiveMode.value,
+  ),
+);
 const navigationActive = computed(() => navigation.isActive.value);
 const navigationFollowing = ref(true);
 
@@ -591,6 +600,10 @@ onBeforeUnmount(() => {
           :navigation-position="navigation.position.value"
           :navigation-heading="navigation.heading.value"
           :navigation-speed-meters-per-second="navigation.speedMetersPerSecond.value"
+          :navigation-progress-segment-index="navigation.progress.value?.segmentIndex ?? null"
+          :navigation-snapped-point="navigation.progress.value?.snappedPoint ?? null"
+          :navigation-marker-style="navigationPresentation.markerStyle.value"
+          :navigation-pitch="navigationPitch"
           :navigation-padding="navigationPadding"
           :poi-results="mapState.poiResults.value"
           @status-change="handleMapStatus"
@@ -907,6 +920,10 @@ onBeforeUnmount(() => {
             :offline="!mapState.networkOnline.value"
             :simulation="navigation.simulationActive.value"
             :simulation-time-scale="navigation.simulationTimeScale.value"
+            :marker-style="navigationPresentation.markerStyle.value"
+            :perspective-mode="navigationPresentation.perspectiveMode.value"
+            @set-marker-style="navigationPresentation.setMarkerStyle"
+            @set-perspective-mode="navigationPresentation.setPerspectiveMode"
             @stop="handleStopNavigation"
             @retry-gps="navigation.retryGps"
             @set-simulation-time-scale="navigation.setSimulationTimeScale"

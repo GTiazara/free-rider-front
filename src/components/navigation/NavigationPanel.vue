@@ -24,8 +24,13 @@ import {
   SIMULATION_TIME_SCALE_OPTIONS,
 } from '@/utils/navigationSimulation';
 import { formatDistance, formatDuration, formatEta, formatSpeedKmh } from '@/utils/formatters';
+import {
+  NAVIGATION_MARKER_STYLES,
+  type NavigationMarkerStyle,
+  type NavigationPerspectiveMode,
+} from '@/utils/navigationPresentation';
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   status: NavigationStatus;
   progress: NavigationState | null;
   heading?: number | null;
@@ -50,12 +55,19 @@ const props = defineProps<{
   offline: boolean;
   simulation?: boolean;
   simulationTimeScale?: number;
-}>();
+  markerStyle?: NavigationMarkerStyle;
+  perspectiveMode?: NavigationPerspectiveMode;
+}>(), {
+  markerStyle: 'classic',
+  perspectiveMode: '3d',
+});
 
 const emit = defineEmits<{
   (e: 'stop'): void;
   (e: 'retry-gps'): void;
   (e: 'set-simulation-time-scale', scale: number): void;
+  (e: 'set-marker-style', style: NavigationMarkerStyle): void;
+  (e: 'set-perspective-mode', mode: NavigationPerspectiveMode): void;
 }>();
 
 const DIAL_PANEL_ID = 'nav-dial-details';
@@ -216,6 +228,10 @@ const showSimulation = computed(() => props.simulation === true && !arrived.valu
 const currentSimulationTimeScale = computed(() =>
   normalizeSimulationTimeScale(props.simulationTimeScale),
 );
+const markerStyleOptions = NAVIGATION_MARKER_STYLES.map(style => ({
+  value: style,
+  label: fr.navigation.markerStyles[style],
+}));
 const simulationTimeScaleOptions = SIMULATION_TIME_SCALE_OPTIONS.map(scale => ({
   value: scale,
   label:
@@ -244,6 +260,17 @@ watch(arrived, value => {
 function handleStop() {
   detailsOpen.value = false;
   emit('stop');
+}
+
+function handleMarkerStyleChange(event: Event) {
+  const target = event.target as HTMLSelectElement | null;
+  if (!target) return;
+  const style = target.value as NavigationMarkerStyle;
+  if (NAVIGATION_MARKER_STYLES.includes(style)) emit('set-marker-style', style);
+}
+
+function togglePerspective() {
+  emit('set-perspective-mode', props.perspectiveMode === '3d' ? '2d' : '3d');
 }
 
 function handleSimulationTimeScaleChange(event: Event) {
@@ -423,6 +450,30 @@ function handleSimulationTimeScaleChange(event: Event) {
               <span class="nav-destination-label">{{ fr.navigation.destinationLabel }} :</span>
               {{ props.destinationLabel }}
             </p>
+
+            <div class="nav-presentation-controls">
+              <label class="nav-presentation-field">
+                <span>{{ fr.navigation.markerStyleLabel }}</span>
+                <select
+                  :value="props.markerStyle"
+                  :aria-label="fr.navigation.markerStyleLabel"
+                  @change="handleMarkerStyleChange"
+                >
+                  <option v-for="option in markerStyleOptions" :key="option.value" :value="option.value">
+                    {{ option.label }}
+                  </option>
+                </select>
+              </label>
+              <button
+                type="button"
+                class="nav-perspective-toggle"
+                :aria-pressed="props.perspectiveMode === '3d'"
+                :aria-label="props.perspectiveMode === '3d' ? fr.navigation.switchTo2d : fr.navigation.switchTo3d"
+                @click="togglePerspective"
+              >
+                {{ props.perspectiveMode === '3d' ? fr.navigation.perspective3d : fr.navigation.perspective2d }}
+              </button>
+            </div>
 
             <div
               class="nav-coherence-detail"
@@ -1002,6 +1053,63 @@ function handleSimulationTimeScaleChange(event: Event) {
   animation: nav-dial-in 0.16s ease-out;
 }
 
+.nav-presentation-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: end;
+  gap: 8px;
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.nav-presentation-field {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.nav-presentation-field select {
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+
+.nav-perspective-toggle {
+  justify-self: start;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid rgba(14, 165, 233, 0.3);
+  border-radius: 10px;
+  background: rgba(14, 165, 233, 0.09);
+  color: #075985;
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.nav-perspective-toggle[aria-pressed='true'] {
+  background: #e0f2fe;
+  border-color: #38bdf8;
+}
+
+.nav-perspective-toggle:focus-visible,
+.nav-presentation-field select:focus-visible {
+  outline: 3px solid rgba(14, 165, 233, 0.5);
+  outline-offset: 2px;
+}
+
 @keyframes nav-dial-in {
   from {
     opacity: 0;
@@ -1275,6 +1383,15 @@ function handleSimulationTimeScaleChange(event: Event) {
   .nav-dial-toggle {
     width: 42px;
     height: 42px;
+  }
+
+  .nav-presentation-field {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+
+  .nav-presentation-field select {
+    width: 100%;
   }
 
   .nav-coherence {

@@ -35,6 +35,7 @@ export interface NavigationPose {
   lon: number;
   heading: number;
   zoom: number;
+  pitch: number;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -216,6 +217,7 @@ export function createNavigationPose(
   speedMetersPerSecond: number | null | undefined,
   fallbackHeading = 0,
   baseZoom: number = DEFAULT_NAVIGATION_ZOOM,
+  pitch = 52,
 ): NavigationPose {
   const resolvedHeading =
     typeof heading === 'number' && Number.isFinite(heading)
@@ -226,6 +228,7 @@ export function createNavigationPose(
     lon: coords.lon,
     heading: resolvedHeading,
     zoom: navigationZoomForSpeed(speedMetersPerSecond, baseZoom),
+    pitch: Number.isFinite(pitch) ? clamp(pitch, 0, 60) : 52,
   };
 }
 
@@ -241,5 +244,6 @@ export function interpolateNavigationPose(
     lon: coords.lon,
     heading: interpolateHeading(from.heading, to.heading, progress),
     zoom: from.zoom + (to.zoom - from.zoom) * progress,
+    pitch: from.pitch + (to.pitch - from.pitch) * progress,
   };
 }

@@ -91,9 +91,30 @@ describe('NavigationInstructionCard', () => {
     expect(laneEls[0].classes()).not.toContain('active');
     expect(laneEls[1].classes()).toContain('active');
     expect(laneEls[2].classes()).toContain('invalid');
-    expect(laneEls[1].attributes('aria-label')).toBe('À droite');
+    expect(laneEls[0].attributes('aria-label')).toBe(fr.navigation.lanes.directions.straight);
+    expect(laneEls[1].attributes('aria-label')).toBe(
+      `${fr.navigation.lanes.directions.right}, ${fr.navigation.lanes.recommended}`,
+    );
+    expect(laneEls[2].attributes('aria-label')).toBe(fr.navigation.lanes.directions.left);
+    expect(laneEls[1].attributes('title')).toBe(
+      `${fr.navigation.lanes.directions.right}, ${fr.navigation.lanes.recommended}`,
+    );
     expect(wrapper.find('.nav-lanes').attributes('aria-label')).toBe(fr.navigation.lanes.label);
     expect(wrapper.find('.nav-waiting').exists()).toBe(false);
+  });
+
+  it('signale le suivi local en français pendant le guidage', () => {
+    const wrapper = mountCard();
+    const badge = wrapper.find('.nav-local-processing');
+    expect(badge.exists()).toBe(true);
+    expect(badge.text()).toBe(fr.navigation.localProcessing);
+    expect(badge.attributes('title')).toBe(fr.navigation.localProcessingTitle);
+    expect(badge.attributes('role')).toBe('note');
+
+    // Le badge reste présent tant que la carte d'instruction est affichée,
+    // y compris avant le premier relevé GPS.
+    const waiting = mountCard({ progress: null });
+    expect(waiting.find('.nav-local-processing').exists()).toBe(true);
   });
 
   it('affiche le nombre de sorties d’un rond-point et masque les voies vides', () => {
@@ -102,7 +123,17 @@ describe('NavigationInstructionCard', () => {
     });
 
     expect(wrapper.text()).toContain('Sortie 2');
+    expect(wrapper.find('.nav-instruction').text()).toBe(stepRoundabout.instruction);
     expect(wrapper.find('.nav-lanes').exists()).toBe(false);
+  });
+
+  it('ne recommande aucune voie quand les données de voies sont absentes', () => {
+    const wrapper = mountCard({
+      progress: makeProgress({ nextStep: stepCurrent }),
+    });
+    expect(wrapper.find('.nav-instruction').text()).toBe(stepCurrent.instruction);
+    expect(wrapper.find('.nav-lanes').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain(fr.navigation.lanes.recommended);
   });
 
   it('affiche l’attente du GPS tant qu’aucune progression n’est disponible', () => {

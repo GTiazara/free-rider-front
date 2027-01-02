@@ -14,6 +14,10 @@ import { GeocodingApiError } from '@/services/geocoding';
 import { createNavigationStorage } from '@/services/navigationStorage';
 import { RoutingApiError } from '@/services/routing';
 import {
+  NAVIGATION_PRESENTATION_STORAGE_KEY,
+  resolveNavigationPitch,
+} from '@/utils/navigationPresentation';
+import {
   createMusicPlayer,
   setMusicPlayerForTests,
   type MusicPlayer,
@@ -61,6 +65,11 @@ vi.mock('@/components/map/MapCanvas.vue', () => ({
       'navigationPosition',
       'navigationHeading',
       'navigationSpeedMetersPerSecond',
+      'navigationProgressSegmentIndex',
+      'navigationSnappedPoint',
+      'navigationMarkerStyle',
+      'navigationZoom',
+      'navigationPitch',
       'navigationPadding',
       'poiResults',
     ],
@@ -662,6 +671,94 @@ describe('MapView (intégration)', () => {
     expect(wrapper.find('.route-planner').exists()).toBe(true);
   });
 
+  it('charge, applique et enregistre les préférences de marqueur et de perspective', async () => {
+    window.localStorage.setItem(
+      NAVIGATION_PRESENTATION_STORAGE_KEY,
+      JSON.stringify({ markerStyle: 'cyclist', perspectiveMode: '2d' }),
+    );
+    const wrapper = mountMapView();
+    await startNavigation(wrapper);
+    const mapStub = wrapper.findComponent({ name: 'MapCanvas' });
+
+    expect(mapStub.props('navigationMarkerStyle')).toBe('cyclist');
+    expect(mapStub.props('navigationPitch')).toBe(0);
+
+    await wrapper.find('.nav-dial-toggle').trigger('click');
+    const select = wrapper.find('.nav-presentation-field select');
+    expect((select.element as HTMLSelectElement).value).toBe('cyclist');
+    const toggle = wrapper.find('.nav-perspective-toggle');
+    expect(toggle.attributes('aria-pressed')).toBe('false');
+    expect(toggle.text()).toBe(fr.navigation.perspective2d);
+
+    await select.setValue('pedestrian');
+    await flushPromises();
+    expect(mapStub.props('navigationMarkerStyle')).toBe('pedestrian');
+    expect(JSON.parse(window.localStorage.getItem(NAVIGATION_PRESENTATION_STORAGE_KEY) ?? '{}')).toEqual({
+      markerStyle: 'pedestrian',
+      perspectiveMode: '2d',
+    });
+
+    await toggle.trigger('click');
+    await flushPromises();
+    expect(mapStub.props('navigationPitch')).toBe(resolveNavigationPitch(null, '3d'));
+    expect(toggle.attributes('aria-pressed')).toBe('true');
+    expect(toggle.text()).toBe(fr.navigation.perspective3d);
+    expect(JSON.parse(window.localStorage.getItem(NAVIGATION_PRESENTATION_STORAGE_KEY) ?? '{}')).toEqual({
+      markerStyle: 'pedestrian',
+      perspectiveMode: '3d',
+    });
+    wrapper.unmount();
+  });
+
+  it('transmet la progression projetée et adapte le pitch à la vitesse, avec remise à zéro en 2D', async () => {
+    const wrapper = mountMapView();
+    await startNavigation(wrapper);
+    const mapStub = wrapper.findComponent({ name: 'MapCanvas' });
+    const onSample = mockWatchPosition.mock.calls[0][0] as (sample: GeolocationSample) => void;
+
+    onSample({
+      ...primaryRoute.geometry[0],
+      accuracy: 5,
+      heading: 200,
+      speed: 10,
+      timestamp: 1,
+    });
+    await flushPromises();
+    expect(mapStub.props('navigationProgressSegmentIndex')).toBe(0);
+    const firstSnapped = mapStub.props('navigationSnappedPoint');
+    expect(firstSnapped).not.toBeNull();
+    const firstSpeed = mapStub.props('navigationSpeedMetersPerSecond');
+    expect(mapStub.props('navigationPitch')).toBe(resolveNavigationPitch(firstSpeed, '3d'));
+
+    // Déplacement réaliste (~50 m en 5 s) pour rester sous le garde-fou de
+    // plausibilité GPS tout en avançant sur la géométrie.
+    onSample({
+      ...pointOnPrimaryRoute(0.02),
+      accuracy: 5,
+      heading: 200,
+      speed: 20,
+      timestamp: 5000,
+    });
+    await flushPromises();
+    expect(mapStub.props('navigationProgressSegmentIndex')).toBe(0);
+    expect(mapStub.props('navigationSnappedPoint')).not.toEqual(firstSnapped);
+    const secondSpeed = mapStub.props('navigationSpeedMetersPerSecond');
+    const secondPitch = mapStub.props('navigationPitch');
+    expect(secondPitch).toBe(resolveNavigationPitch(secondSpeed, '3d'));
+    expect(secondPitch).toBeGreaterThan(resolveNavigationPitch(firstSpeed, '3d'));
+    expect(secondPitch).toBeLessThanOrEqual(58);
+
+    await wrapper.find('.nav-dial-toggle').trigger('click');
+    await wrapper.find('.nav-perspective-toggle').trigger('click');
+    await flushPromises();
+    expect(mapStub.props('navigationPitch')).toBe(0);
+
+    await wrapper.find('.nav-perspective-toggle').trigger('click');
+    await flushPromises();
+    expect(mapStub.props('navigationPitch')).toBe(resolveNavigationPitch(secondSpeed, '3d'));
+    wrapper.unmount();
+  });
+
   it('affiche le bouton Recentrer quand le suivi est suspendu puis recentre et masque le bouton', async () => {
     const wrapper = mountMapView();
     await startNavigation(wrapper);
@@ -725,8 +822,28 @@ describe('MapView (intégration)', () => {
       alternatives: 0,
       traffic: false,
     });
-    expect(wrapper.findComponent({ name: 'MapCanvas' }).props('routes')).toEqual([rerouted]);
+    const reroutedMapStub = wrapper.findComponent({ name: 'MapCanvas' });
+    expect(reroutedMapStub.props('routes')).toEqual([rerouted]);
     expect(wrapper.find('.nav-notice-info').text()).toContain(fr.navigation.rerouted);
+
+    // Le suivi repart sur la nouvelle géométrie : la projection et la portion
+    // parcourue sont recalculées sans conserver l'ancien point.
+    const newRouteStart = rerouted.geometry[0];
+    const newRouteMid = {
+      lat: newRouteStart.lat + (lyon.lat - newRouteStart.lat) * 0.1,
+      lon: newRouteStart.lon + (lyon.lon - newRouteStart.lon) * 0.1,
+    };
+    onSample({ ...newRouteStart, accuracy: 5, heading: 200, speed: 10, timestamp: 10_000 });
+    onSample({ ...newRouteMid, accuracy: 5, heading: 200, speed: 10, timestamp: 20_000 });
+    await flushPromises();
+    expect(reroutedMapStub.props('navigationProgressSegmentIndex')).toBe(0);
+    const snappedAfterReroute = reroutedMapStub.props('navigationSnappedPoint') as {
+      lat: number;
+      lon: number;
+    } | null;
+    expect(snappedAfterReroute).not.toBeNull();
+    expect(snappedAfterReroute!.lat).toBeCloseTo(newRouteMid.lat, 2);
+    expect(snappedAfterReroute!.lon).toBeCloseTo(newRouteMid.lon, 2);
     expect(mockVoiceSpeak).toHaveBeenCalledWith(
       expect.stringContaining(fr.navigation.voice.rerouted),
       expect.objectContaining({ interrupt: true, onDone: expect.any(Function) }),
@@ -736,12 +853,19 @@ describe('MapView (intégration)', () => {
   it('affiche le refus GPS pendant la navigation et permet de réessayer', async () => {
     const wrapper = mountMapView();
     await startNavigation(wrapper);
+    const mapStub = wrapper.findComponent({ name: 'MapCanvas' });
 
     const onError = mockWatchPosition.mock.calls[0][1] as (error: GeolocationWatchError) => void;
     onError('denied');
     await flushPromises();
 
     expect(wrapper.find('.nav-gps-error').text()).toContain(fr.navigation.gpsDenied);
+    // Sans position valide, aucune portion parcourue n'est inventée et les
+    // préférences restent appliquées sans perturber le guidage.
+    expect(mapStub.props('navigationProgressSegmentIndex')).toBeNull();
+    expect(mapStub.props('navigationSnappedPoint')).toBeNull();
+    expect(mapStub.props('navigationMarkerStyle')).toBe('classic');
+    expect(mapStub.props('navigationPitch')).toBe(resolveNavigationPitch(null, '3d'));
     await wrapper.find('.nav-retry-gps-btn').trigger('click');
     expect(mockWatchPosition).toHaveBeenCalledTimes(2);
     expect(mockWatchRemove).toHaveBeenCalledTimes(1);
@@ -917,6 +1041,7 @@ describe('MapView (intégration)', () => {
     await simulateButton.trigger('click');
     await flushPromises();
 
+    const simulationMapStub = wrapper.findComponent({ name: 'MapCanvas' });
     expect(mockWatchPosition).not.toHaveBeenCalled();
     expect(mockWakeAcquire).toHaveBeenCalledTimes(1);
     const notice = wrapper.find('.nav-simulation');
@@ -935,6 +1060,13 @@ describe('MapView (intégration)', () => {
     // ×1 : après 1 s réelle, la voiture accélère depuis l'arrêt (~9 km/h).
     expect(readSpeed()).toBeGreaterThan(0);
     expect(readSpeed()).toBeLessThanOrEqual(15);
+    expect(simulationMapStub.props('navigationProgressSegmentIndex')).toBe(0);
+    const initialSimulationSnap = simulationMapStub.props('navigationSnappedPoint');
+    expect(initialSimulationSnap).not.toBeNull();
+    const initialSimulationSpeed = simulationMapStub.props('navigationSpeedMetersPerSecond');
+    expect(simulationMapStub.props('navigationPitch')).toBe(
+      resolveNavigationPitch(initialSimulationSpeed, '3d'),
+    );
 
     // Passage en ×10 : la vitesse simulée atteint rapidement la limitation (50 km/h).
     await select.setValue('10');
@@ -944,6 +1076,14 @@ describe('MapView (intégration)', () => {
     await flushPromises();
     expect(readSpeed()).toBeGreaterThan(30);
     expect(readSpeed()).toBeLessThanOrEqual(50);
+    expect(simulationMapStub.props('navigationSnappedPoint')).not.toEqual(initialSimulationSnap);
+    const acceleratedSpeed = simulationMapStub.props('navigationSpeedMetersPerSecond');
+    expect(simulationMapStub.props('navigationPitch')).toBe(
+      resolveNavigationPitch(acceleratedSpeed, '3d'),
+    );
+    expect(simulationMapStub.props('navigationPitch')).toBeGreaterThan(
+      resolveNavigationPitch(initialSimulationSpeed, '3d'),
+    );
 
     wrapper.unmount();
   });

@@ -145,6 +145,20 @@ export const fr = {
     dialDetailsAriaLabel: 'Détails et actions de navigation',
     recenter: 'Recentrer',
     recenterAriaLabel: 'Recentrer la carte sur ma position',
+    localProcessing: 'Suivi local',
+    localProcessingTitle: 'Position et progression calculées sur cet appareil',
+    markerStyleLabel: 'Style du marqueur',
+    perspective2d: 'Vue 2D',
+    perspective3d: 'Perspective 3D',
+    switchTo2d: 'Passer en vue 2D',
+    switchTo3d: 'Activer la perspective 3D',
+    markerStyles: {
+      classic: 'Classique',
+      car: 'Voiture',
+      motorcycle: 'Moto',
+      cyclist: 'Cycliste',
+      pedestrian: 'Piéton',
+    },
     directionCoherence: {
       label: 'Cap',
       userLegend: 'Vous',
@@ -197,6 +211,7 @@ export const fr = {
     },
     lanes: {
       label: 'Voies de circulation',
+      recommended: 'voie conseillée',
       directions: {
         left: 'À gauche',
         straight: 'Tout droit',

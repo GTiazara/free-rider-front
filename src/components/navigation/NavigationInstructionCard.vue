@@ -109,7 +109,8 @@ function laneAriaLabel(lane: RouteLane): string {
   const labels = lane.directions.map(
     direction => fr.navigation.lanes.directions[direction.toLowerCase()] ?? direction,
   );
-  return labels.join(', ');
+  const summary = labels.join(', ');
+  return lane.active ? `${summary}, ${fr.navigation.lanes.recommended}` : summary;
 }
 
 interface UpcomingInstruction {
@@ -176,6 +177,13 @@ const roundaboutExitLabel = computed(() => {
   >
     <div class="nav-card-head">
       <span class="eyebrow nav-eyebrow">{{ fr.navigation.eyebrow }}</span>
+      <span
+        class="nav-local-processing"
+        role="note"
+        :title="fr.navigation.localProcessingTitle"
+      >
+        {{ fr.navigation.localProcessing }}
+      </span>
       <span
         v-if="props.progress?.offRoute && props.status !== 'recalculating'"
         class="badge warn nav-offroute-badge"
@@ -257,6 +265,20 @@ const roundaboutExitLabel = computed(() => {
 
 .nav-eyebrow {
   margin-right: auto;
+}
+
+.nav-local-processing {
+  flex-shrink: 0;
+  padding: 3px 7px;
+  border: 1px solid rgba(14, 165, 233, 0.2);
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.08);
+  color: #0369a1;
+  font-size: 9px;
+  font-weight: 850;
+  letter-spacing: 0.35px;
+  line-height: 1.2;
+  text-transform: uppercase;
 }
 
 .nav-card-head .badge {
@@ -366,9 +388,10 @@ const roundaboutExitLabel = computed(() => {
 }
 
 .nav-lane.active {
-  background: var(--primary);
-  border-color: var(--primary);
+  background: #0284c7;
+  border-color: #0369a1;
   color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2), 0 3px 8px rgba(3, 105, 161, 0.24);
 }
 
 .nav-lane.invalid {

@@ -930,8 +930,8 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await expect(dock).toBeVisible();
     await expect(tabBar).toBeVisible();
     await expect(visibleVersion).toBeVisible();
-    await expect(visibleVersion).toContainText('v0.6.0');
-    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.6.0');
+    await expect(visibleVersion).toContainText('v0.7.0');
+    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.7.0');
     await expect(hiddenVersion).toBeHidden();
     await assertInsideViewport(page, visibleVersion, 'Version de l’application');
 
@@ -4225,6 +4225,148 @@ test.describe('LogPoseMap 0.4.0 — Lecteur de musique local', () => {
     await expect(page.locator('.nav-speed')).toHaveAttribute('data-gnss-quality', 'excellent');
     await expect(page.locator('.nav-speed')).toContainText('36');
     await expect(page.locator('.nav-gnss-poor')).toHaveCount(0);
+
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('guidage moderne : portions parcourue/restante, cinq marqueurs, perspective 2D/3D et voie conseillée', async ({ page }, testInfo) => {
+    test.setTimeout(90_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const mid = primaryMidpoint(from, DESTINATION_LYON);
+    const routePoints = [from, mid, DESTINATION_LYON];
+    const routeHeading = bearingDegrees(from, mid);
+    const base = Date.now();
+
+    // Indicateur de suivi local et voies recommandées.
+    const localBadge = page.locator('.nav-local-processing');
+    await expect(localBadge).toBeVisible();
+    await expect(localBadge).toHaveText('Suivi local');
+    await expect(localBadge).toHaveAttribute('role', 'note');
+    await expect(localBadge).toHaveAttribute(
+      'title',
+      'Position et progression calculées sur cet appareil',
+    );
+
+    const mapCanvas = page.locator('.fr-map-canvas');
+    await emitGeo(page, {
+      ...from,
+      heading: routeHeading,
+      speed: 12.5,
+      timestamp: base,
+    });
+    await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
+    const activeLane = page.locator('.nav-lanes .nav-lane').nth(1);
+    await expect(activeLane).toHaveClass(/active/);
+    await expect(activeLane).toHaveAttribute('aria-label', 'À droite, voie conseillée');
+    await expect(activeLane).toHaveAttribute('title', 'À droite, voie conseillée');
+
+    // Avance de 250 m sur le premier segment : la portion parcourue apparaît
+    // distinctement de la portion restante.
+    const advanced = pointAlongRoute(routePoints, 250);
+    await emitGeo(page, {
+      ...advanced,
+      heading: routeHeading,
+      speed: 12.5,
+      timestamp: base + 1000,
+    });
+    await emitGeo(page, {
+      ...advanced,
+      heading: routeHeading,
+      speed: 12.5,
+      timestamp: base + 2000,
+    });
+    await expect(mapCanvas).toHaveAttribute('data-navigation-portions', 'traveled-and-remaining');
+    await expect
+      .poll(async () => Number(await mapCanvas.getAttribute('data-map-pitch')))
+      .toBeGreaterThan(40);
+
+    // Le speed-dial expose les cinq marqueurs, tous rendus par un SVG local.
+    await page.locator('.nav-dial-toggle').click();
+    const markerSelect = page.locator('.nav-presentation-field select');
+    await expect(markerSelect).toHaveAttribute('aria-label', 'Style du marqueur');
+    expect(
+      (await markerSelect.boundingBox())?.width ?? 0,
+      'sélecteur de marqueur lisible et non tronqué',
+    ).toBeGreaterThanOrEqual(120);
+    const markerStyles = [
+      ['classic', 'Classique'],
+      ['car', 'Voiture'],
+      ['motorcycle', 'Moto'],
+      ['cyclist', 'Cycliste'],
+      ['pedestrian', 'Piéton'],
+    ] as const;
+    for (const [value, label] of markerStyles) {
+      await markerSelect.selectOption(value);
+      const marker = page.locator('.fr-user-marker--navigating');
+      await expect(marker).toHaveAttribute('data-marker-style', value);
+      await expect(marker).toHaveAttribute('aria-label', label);
+      await expect(marker.locator('.fr-user-marker-arrow svg')).toHaveCount(1);
+    }
+    await markerSelect.selectOption('motorcycle');
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          window.localStorage.getItem('logposemap.navigation.presentation.v1'),
+        ),
+      )
+      .toContain('"markerStyle":"motorcycle"');
+
+    // Bascule 2D/perspective : le pitch tombe à zéro en 2D et revient en
+    // perspective à la vitesse courante.
+    const perspectiveToggle = page.locator('.nav-perspective-toggle');
+    await expect(perspectiveToggle).toHaveAttribute('aria-pressed', 'true');
+    await expect(perspectiveToggle).toHaveText('Perspective 3D');
+    await expect(perspectiveToggle).toHaveAttribute('aria-label', 'Passer en vue 2D');
+    await emitGeo(page, {
+      ...advanced,
+      heading: routeHeading,
+      speed: 12.5,
+      timestamp: Date.now(),
+    });
+    await expect(page.locator('canvas.maplibregl-canvas')).toBeVisible();
+    await page.waitForTimeout(2800);
+    await assertNavigationLayout(page, { dialOpen: true });
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-guidance.png`,
+    });
+
+    await perspectiveToggle.click();
+    await expect(perspectiveToggle).toHaveAttribute('aria-pressed', 'false');
+    await expect(perspectiveToggle).toHaveText('Vue 2D');
+    await expect(perspectiveToggle).toHaveAttribute('aria-label', 'Activer la perspective 3D');
+    await expect.poll(() => mapCanvas.getAttribute('data-map-pitch')).toBe('0');
+    await emitGeo(page, {
+      ...advanced,
+      heading: routeHeading,
+      speed: 12.5,
+      timestamp: Date.now(),
+    });
+    await assertNavigationLayout(page, { dialOpen: true });
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-guidance-2d.png`,
+    });
+
+    await perspectiveToggle.click();
+    await expect(perspectiveToggle).toHaveAttribute('aria-pressed', 'true');
+    await expect
+      .poll(async () => Number(await mapCanvas.getAttribute('data-map-pitch')))
+      .toBeGreaterThan(40);
 
     expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
   });

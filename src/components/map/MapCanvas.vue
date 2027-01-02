@@ -7,6 +7,9 @@ import type { GeocodingPlace, MapCoords, MapStatus, MapViewportState } from '@/t
 import type { NearbyPoi, PoiMapResults } from '@/types/poi';
 import type { RouteOption, RouteOriginMode } from '@/types/routing';
 import { formatDistance } from '@/utils/formatters';
+import { createNavigationMarkerSymbol } from '@/utils/navigationMarkerSymbol';
+import { splitNavigationRoute } from '@/utils/navigationRouteSegments';
+import type { NavigationMarkerStyle } from '@/utils/navigationPresentation';
 import { haversineDistanceMeters, normalizeBearing } from '@/utils/navigation';
 import {
   computeNavigationCameraPadding,
@@ -25,6 +28,11 @@ const SECONDARY_CASING_LAYER_ID = 'fr-routes-secondary-casing';
 const SECONDARY_LINE_LAYER_ID = 'fr-routes-secondary-line';
 const SELECTED_CASING_LAYER_ID = 'fr-routes-selected-casing';
 const SELECTED_LINE_LAYER_ID = 'fr-routes-selected-line';
+const NAVIGATION_SOURCE_ID = 'fr-navigation-route';
+const NAVIGATION_TRAVELED_CASING_LAYER_ID = 'fr-navigation-traveled-casing';
+const NAVIGATION_TRAVELED_LINE_LAYER_ID = 'fr-navigation-traveled-line';
+const NAVIGATION_REMAINING_CASING_LAYER_ID = 'fr-navigation-remaining-casing';
+const NAVIGATION_REMAINING_LINE_LAYER_ID = 'fr-navigation-remaining-line';
 
 const props = withDefaults(
   defineProps<{
@@ -41,6 +49,9 @@ const props = withDefaults(
     navigationPosition?: MapCoords | null;
     navigationHeading?: number | null;
     navigationSpeedMetersPerSecond?: number | null;
+    navigationProgressSegmentIndex?: number | null;
+    navigationSnappedPoint?: MapCoords | null;
+    navigationMarkerStyle?: NavigationMarkerStyle;
     navigationZoom?: number;
     navigationPitch?: number;
     navigationPadding?: {
@@ -61,6 +72,9 @@ const props = withDefaults(
     navigationPosition: null,
     navigationHeading: null,
     navigationSpeedMetersPerSecond: null,
+    navigationProgressSegmentIndex: null,
+    navigationSnappedPoint: null,
+    navigationMarkerStyle: 'classic',
     navigationZoom: 17,
     navigationPitch: 52,
     navigationPadding: null,
@@ -77,6 +91,10 @@ const emit = defineEmits<{
 }>();
 
 const container = ref<HTMLDivElement | null>(null);
+// Attributs d'observabilité pour vérifier le rendu MapLibre (E2E) sans
+// exposer l'instance de carte.
+const navigationPortions = ref<'none' | 'remaining' | 'traveled' | 'traveled-and-remaining'>('none');
+const appliedNavigationPitch = ref<number | null>(null);
 let map: maplibregl.Map | null = null;
 let userMarker: maplibregl.Marker | null = null;
 let destinationMarker: maplibregl.Marker | null = null;
@@ -114,6 +132,8 @@ function createUserMarkerElement(): HTMLDivElement {
   const arrow = document.createElement('span');
   arrow.className = 'fr-user-marker-arrow';
   arrow.setAttribute('aria-hidden', 'true');
+  arrow.dataset.markerStyle = props.navigationMarkerStyle;
+  arrow.appendChild(createNavigationMarkerSymbol(props.navigationMarkerStyle));
   el.appendChild(arrow);
   return el;
 }
@@ -127,15 +147,25 @@ function syncUserMarkerMode(headingOverride?: number | null) {
   if (!userMarker) return;
   const el = userMarker.getElement();
   el.classList.toggle('fr-user-marker--navigating', props.navigationActive);
+  const markerStyle = props.navigationMarkerStyle;
+  el.dataset.markerStyle = markerStyle;
+  el.setAttribute(
+    'aria-label',
+    props.navigationActive ? fr.navigation.markerStyles[markerStyle] : fr.status.gpsActive,
+  );
   const arrow = el.querySelector<HTMLElement>('.fr-user-marker-arrow');
   if (!arrow) return;
+  if (arrow.dataset.markerStyle !== markerStyle) {
+    arrow.replaceChildren(createNavigationMarkerSymbol(markerStyle));
+    arrow.dataset.markerStyle = markerStyle;
+  }
   const headingSource = headingOverride !== undefined ? headingOverride : props.navigationHeading;
   const hasHeading = typeof headingSource === 'number' && Number.isFinite(headingSource);
   const heading = hasHeading ? normalizeBearing(headingSource) : null;
   const mapBearing = normalizeBearing(currentMapBearing());
   // La caméra de navigation est déjà orientée « cap en haut » (bearing =
-  // heading) : la flèche doit rester alignée sur le haut de l'écran, et
-  // suivre la rotation réelle de la carte si l'utilisateur la fait pivoter.
+  // heading) : le marqueur reste aligné sur le haut de l’écran et suit les
+  // rotations manuelles de la carte.
   const rotation = resolveMarkerRotation(heading, mapBearing);
   const displayedRotation = Math.round(rotation * 100) / 100;
   arrow.style.transform = `rotate(${displayedRotation}deg)`;
@@ -201,10 +231,11 @@ function currentTimeMs(): number {
 
 function applyCameraPose(pose: NavigationPose) {
   if (!map || !props.navigationActive) return;
+  appliedNavigationPitch.value = Math.round(pose.pitch * 10) / 10;
   map.jumpTo({
     center: [pose.lon, pose.lat],
     zoom: pose.zoom,
-    pitch: props.navigationPitch,
+    pitch: pose.pitch,
     bearing: pose.heading,
     padding: navigationPaddingValues(),
   });
@@ -232,6 +263,7 @@ function resolveTargetPose(): NavigationPose | null {
     props.navigationSpeedMetersPerSecond,
     fallbackHeading,
     props.navigationZoom,
+    props.navigationPitch,
   );
 }
 
@@ -259,14 +291,20 @@ function startNavigationPoseUpdate(immediate = false) {
       Math.abs(
         ((((poseAnimationTo.heading - target.heading) % 360) + 540) % 360) - 180,
       ) < 0.01 &&
-      Math.abs(poseAnimationTo.zoom - target.zoom) < 0.001;
+      Math.abs(poseAnimationTo.zoom - target.zoom) < 0.001 &&
+      Math.abs(poseAnimationTo.pitch - target.pitch) < 0.01;
     if (sameTarget) return;
   }
   cancelPoseAnimation();
   const from = { ...renderedPose };
   const distance = haversineDistanceMeters(from, target);
   const headingDelta = Math.abs((((from.heading - target.heading) % 360) + 540) % 360 - 180);
-  if (distance < 0.01 && headingDelta < 0.01 && Math.abs(from.zoom - target.zoom) < 0.001) {
+  if (
+    distance < 0.01 &&
+    headingDelta < 0.01 &&
+    Math.abs(from.zoom - target.zoom) < 0.001 &&
+    Math.abs(from.pitch - target.pitch) < 0.01
+  ) {
     applyRenderedPose(target);
     return;
   }
@@ -506,6 +544,46 @@ function routeGeoJson(): GeoJSON {
   ) as unknown as GeoJSON;
 }
 
+function navigationRouteGeoJson(): GeoJSON {
+  const route =
+    props.routes.find(option => option.id === props.selectedRouteId) ?? props.routes[0];
+  const segments = props.navigationActive && route
+    ? splitNavigationRoute(
+        route.geometry,
+        props.navigationProgressSegmentIndex,
+        props.navigationSnappedPoint,
+      )
+    : { traveled: [], remaining: [] };
+  if (!props.navigationActive || !route) {
+    navigationPortions.value = 'none';
+  } else {
+    const hasTraveled = segments.traveled.length >= 2;
+    const hasRemaining = segments.remaining.length >= 2;
+    navigationPortions.value =
+      hasTraveled && hasRemaining
+        ? 'traveled-and-remaining'
+        : hasTraveled
+          ? 'traveled'
+          : hasRemaining
+            ? 'remaining'
+            : 'none';
+  }
+  const features = [
+    { portion: 'traveled', points: segments.traveled },
+    { portion: 'remaining', points: segments.remaining },
+  ]
+    .filter(segment => segment.points.length >= 2)
+    .map(segment => ({
+      type: 'Feature',
+      properties: { portion: segment.portion },
+      geometry: {
+        type: 'LineString',
+        coordinates: segment.points.map(point => [point.lon, point.lat]),
+      },
+    }));
+  return { type: 'FeatureCollection', features } as unknown as GeoJSON;
+}
+
 function ensureRouteLayers() {
   if (!map || !styleReady) return;
 
@@ -514,6 +592,13 @@ function ensureRouteLayers() {
     map.addSource(ROUTE_SOURCE_ID, { type: 'geojson', data: routeGeoJson() });
   } else {
     existingSource.setData(routeGeoJson());
+  }
+
+  const navigationSource = map.getSource(NAVIGATION_SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
+  if (!navigationSource) {
+    map.addSource(NAVIGATION_SOURCE_ID, { type: 'geojson', data: navigationRouteGeoJson() });
+  } else {
+    navigationSource.setData(navigationRouteGeoJson());
   }
 
   if (!map.getLayer(SECONDARY_CASING_LAYER_ID)) {
@@ -573,6 +658,66 @@ function ensureRouteLayers() {
         'line-width': 6,
       },
     });
+  }
+
+  if (!map.getLayer(NAVIGATION_TRAVELED_CASING_LAYER_ID)) {
+    map.addLayer({
+      id: NAVIGATION_TRAVELED_CASING_LAYER_ID,
+      type: 'line',
+      source: NAVIGATION_SOURCE_ID,
+      filter: ['==', ['get', 'portion'], 'traveled'],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#0f172a', 'line-width': 9, 'line-opacity': 0.62 },
+    });
+  }
+  if (!map.getLayer(NAVIGATION_TRAVELED_LINE_LAYER_ID)) {
+    map.addLayer({
+      id: NAVIGATION_TRAVELED_LINE_LAYER_ID,
+      type: 'line',
+      source: NAVIGATION_SOURCE_ID,
+      filter: ['==', ['get', 'portion'], 'traveled'],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': '#94a3b8',
+        'line-width': 5,
+        'line-opacity': 0.88,
+        'line-dasharray': [1.5, 1.4],
+      },
+    });
+  }
+  if (!map.getLayer(NAVIGATION_REMAINING_CASING_LAYER_ID)) {
+    map.addLayer({
+      id: NAVIGATION_REMAINING_CASING_LAYER_ID,
+      type: 'line',
+      source: NAVIGATION_SOURCE_ID,
+      filter: ['==', ['get', 'portion'], 'remaining'],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#0f172a', 'line-width': 11, 'line-opacity': 0.72 },
+    });
+  }
+  if (!map.getLayer(NAVIGATION_REMAINING_LINE_LAYER_ID)) {
+    map.addLayer({
+      id: NAVIGATION_REMAINING_LINE_LAYER_ID,
+      type: 'line',
+      source: NAVIGATION_SOURCE_ID,
+      filter: ['==', ['get', 'portion'], 'remaining'],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#38bdf8', 'line-width': 7, 'line-opacity': 1 },
+    });
+  }
+
+  const selectedVisibility = props.navigationActive ? 'none' : 'visible';
+  for (const layerId of [SELECTED_CASING_LAYER_ID, SELECTED_LINE_LAYER_ID]) {
+    map.setLayoutProperty(layerId, 'visibility', selectedVisibility);
+  }
+  const navigationVisibility = props.navigationActive ? 'visible' : 'none';
+  for (const layerId of [
+    NAVIGATION_TRAVELED_CASING_LAYER_ID,
+    NAVIGATION_TRAVELED_LINE_LAYER_ID,
+    NAVIGATION_REMAINING_CASING_LAYER_ID,
+    NAVIGATION_REMAINING_LINE_LAYER_ID,
+  ]) {
+    map.setLayoutProperty(layerId, 'visibility', navigationVisibility);
   }
 }
 
@@ -654,6 +799,7 @@ function zoomOut() {
 
 function resetNorth() {
   map?.easeTo({ bearing: 0, pitch: 0, duration: 300 });
+  appliedNavigationPitch.value = 0;
 }
 
 function reloadStyle() {
@@ -806,6 +952,7 @@ watch(
     } else {
       cancelPoseAnimation();
       renderedPose = null;
+      appliedNavigationPitch.value = 0;
       setNavigationFollowing(true);
       updateUserMarker();
       map?.easeTo({ pitch: 0, bearing: 0, duration: 400 });
@@ -847,6 +994,26 @@ watch(
       startNavigationPoseUpdate(false);
     }
   },
+);
+watch(
+  () => props.navigationPitch,
+  () => {
+    if (props.navigationActive && renderedPose) {
+      startNavigationPoseUpdate(false);
+    }
+  },
+);
+watch(
+  () => props.navigationMarkerStyle,
+  () => updateUserMarker(),
+);
+watch(
+  () => [
+    props.navigationActive,
+    props.navigationProgressSegmentIndex,
+    props.navigationSnappedPoint,
+  ] as const,
+  () => syncRouteLayers(),
 );
 watch(
   () => [
@@ -916,7 +1083,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="container" class="fr-map-canvas" :aria-label="fr.map.ariaLabel" />
+  <div
+    ref="container"
+    class="fr-map-canvas"
+    :aria-label="fr.map.ariaLabel"
+    :data-navigation-portions="navigationPortions"
+    :data-map-pitch="appliedNavigationPitch ?? ''"
+  />
 </template>
 
 <style scoped>

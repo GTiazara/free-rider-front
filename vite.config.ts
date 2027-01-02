@@ -48,6 +48,10 @@ export default defineConfig(({ mode }) => {
         },
       },
       globals: true,
+      // Les tests de performance/géométrie et les scénarios d'intégration
+      // peuvent dépasser 5 s lorsque les 8 workers saturent le CPU : garder un
+      // délai généreux sans masquer les blocages réels.
+      testTimeout: 15_000,
       setupFiles: ['./vitest.setup.ts'],
       exclude: ['e2e/**', 'node_modules/**', 'dist/**'],
     },

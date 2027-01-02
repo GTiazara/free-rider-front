@@ -208,8 +208,28 @@ describe('lissage de navigation', () => {
     expect(mid.lat).toBeCloseTo(45.765, 8);
     expect(mid.heading).toBeCloseTo(0, 6);
     expect(mid.zoom).toBeCloseTo((17 + 9) / 2, 5);
+    expect(mid.pitch).toBe(52);
     expect(interpolateNavigationPose(from, to, 0)).toEqual(from);
     expect(interpolateNavigationPose(from, to, 1).heading).toBeCloseTo(10, 6);
     expect(interpolateNavigationPose(from, to, 1).zoom).toBeCloseTo(9, 5);
+  });
+
+  it('intègre le pitch à la pose interpolée et le borne', () => {
+    const pose = createNavigationPose({ lat: 45.76, lon: 4.83 }, 0, 0, 0, 17, 58);
+    expect(pose.pitch).toBe(58);
+    const flat = createNavigationPose({ lat: 45.76, lon: 4.83 }, 0, 0, 0, 17, 0);
+    expect(flat.pitch).toBe(0);
+    expect(createNavigationPose({ lat: 45.76, lon: 4.83 }, 0, 0, 0, 17, 120).pitch).toBe(60);
+    expect(createNavigationPose({ lat: 45.76, lon: 4.83 }, 0, 0, 0, 17, -5).pitch).toBe(0);
+    expect(createNavigationPose({ lat: 45.76, lon: 4.83 }, 0, 0, 0, 17, Number.NaN).pitch).toBe(
+      52,
+    );
+
+    const mid = interpolateNavigationPose(pose, flat, 0.5);
+    expect(mid.pitch).toBe(29);
+    expect(interpolateNavigationPose(pose, flat, 0).pitch).toBe(58);
+    expect(interpolateNavigationPose(pose, flat, 1).pitch).toBe(0);
+    expect(interpolateNavigationPose(pose, flat, 2).pitch).toBe(0);
+    expect(interpolateNavigationPose(pose, flat, Number.NaN).pitch).toBe(58);
   });
 });
