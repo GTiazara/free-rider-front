@@ -17,8 +17,16 @@ import type {
   GeolocationSample,
   GeolocationWatchHandle,
   GeolocationWatchOptions,
+  GnssQuality,
   MapCoords,
+  SpeedConfidence,
+  SpeedSource,
 } from '@/types/geo';
+import {
+  classifyGnssQuality,
+  createGnssPositionFilter,
+  createSpeedEstimator,
+} from '@/utils/gnssPrecision';
 import {
   isRouteTrafficApplicable,
   type NavigationRoutingContext,
@@ -198,6 +206,12 @@ export function useNavigation(options: UseNavigationOptions) {
   const heading = ref<number | null>(null);
   const speedMetersPerSecond = ref<number | null>(null);
   const accuracyMeters = ref<number | null>(null);
+  const gnssRawAccuracyMeters = ref<number | null>(null);
+  const filteredAccuracyMeters = ref<number | null>(null);
+  const gnssQuality = ref<GnssQuality>('none');
+  const speedSource = ref<SpeedSource>('none');
+  const speedConfidence = ref<SpeedConfidence>('none');
+  const isStationary = ref(false);
   const progress = ref<NavigationState | null>(null);
   const voiceEnabled = ref(true);
   const gpsError = ref<NavigationGpsError>(null);
@@ -233,10 +247,23 @@ export function useNavigation(options: UseNavigationOptions) {
   let simulation: NavigationSimulation | null = null;
   let simulationTimer: ReturnType<typeof setInterval> | null = null;
   let lastSimulationTickAt = 0;
+  const gnssFilter = createGnssPositionFilter();
+  const speedEstimator = createSpeedEstimator();
 
   function speak(text: string) {
     if (!voiceEnabled.value || !text) return;
     voice.speak(text, { interrupt: true });
+  }
+
+  function resetPrecisionState() {
+    gnssFilter.reset();
+    speedEstimator.reset();
+    gnssRawAccuracyMeters.value = null;
+    filteredAccuracyMeters.value = null;
+    gnssQuality.value = 'none';
+    speedSource.value = 'none';
+    speedConfidence.value = 'none';
+    isStationary.value = false;
   }
 
   function resetDetectionTracking(seedProgressMeters: number | null = null) {
@@ -402,7 +429,7 @@ export function useNavigation(options: UseNavigationOptions) {
         options.watchOptions ?? {
           enableHighAccuracy: true,
           timeout: 15000,
-          maximumAge: 1000,
+          maximumAge: 0,
         },
       );
     } catch {
@@ -445,14 +472,14 @@ export function useNavigation(options: UseNavigationOptions) {
     if (isGpsSampleOutOfOrder(lastAcceptedTimestamp, sample.timestamp)) return;
 
     const previous = position.value;
-    const nextPosition: MapCoords = { lat: sample.lat, lon: sample.lon };
+    const rawPosition: MapCoords = { lat: sample.lat, lon: sample.lon };
     const sampleTimestamp =
       isFiniteNumber(sample.timestamp) && sample.timestamp > 0 ? sample.timestamp : null;
     const elapsedMs =
       previous && lastAcceptedTimestamp !== null && sampleTimestamp !== null
         ? sampleTimestamp - lastAcceptedTimestamp
         : null;
-    if (previous && !isPlausibleGpsMove(previous, nextPosition, elapsedMs)) {
+    if (previous && !isPlausibleGpsMove(previous, rawPosition, elapsedMs)) {
       // Saut de position physiquement impossible : glitch GPS ignoré.
       return;
     }
@@ -471,6 +498,53 @@ export function useNavigation(options: UseNavigationOptions) {
     }
     scheduleStaleTimer();
 
+    const sanitizedSpeed = sanitizeGpsSpeedMetersPerSecond(sample.speed);
+    const effectiveTimestampMs = sampleTimestamp ?? nowMs;
+
+    let nextPosition: MapCoords = rawPosition;
+    let effectiveAccuracy = accuracy;
+    if (simulationActive.value) {
+      // Mode simulation : positions et vitesses synthétiques exactes sans latence de filtrage.
+      const simSpeed =
+        sanitizedSpeed !== null
+          ? sanitizedSpeed
+          : deriveGpsSpeedMetersPerSecond(
+              previous ? haversineDistanceMeters(previous, rawPosition) : 0,
+              elapsedMs,
+            );
+      speedMetersPerSecond.value = simSpeed;
+      speedSource.value = simSpeed !== null ? 'gnss' : 'none';
+      speedConfidence.value = simSpeed !== null ? 'high' : 'none';
+      isStationary.value = simSpeed !== null && simSpeed < 0.1;
+      gnssRawAccuracyMeters.value = accuracy;
+      filteredAccuracyMeters.value = accuracy;
+      gnssQuality.value = classifyGnssQuality(accuracy);
+    } else {
+      const filtered = gnssFilter.update({
+        coords: rawPosition,
+        accuracyMeters: accuracy,
+        timestampMs: effectiveTimestampMs,
+      });
+      nextPosition = filtered.coords;
+      effectiveAccuracy = accuracy !== null ? filtered.estimatedAccuracyMeters : null;
+      gnssRawAccuracyMeters.value = accuracy;
+      filteredAccuracyMeters.value = filtered.estimatedAccuracyMeters;
+      gnssQuality.value = classifyGnssQuality(accuracy);
+
+      const speedEstimate = speedEstimator.update({
+        coords: nextPosition,
+        accuracyMeters: accuracy,
+        filteredAccuracyMeters: filtered.estimatedAccuracyMeters,
+        dopplerSpeedMps: sanitizedSpeed,
+        speedAccuracyMps: sample.speedAccuracy,
+        timestampMs: effectiveTimestampMs,
+      });
+      speedMetersPerSecond.value = speedEstimate.speedMetersPerSecond;
+      speedSource.value = speedEstimate.source;
+      speedConfidence.value = speedEstimate.confidence;
+      isStationary.value = speedEstimate.isStationary;
+    }
+
     const movedDistance = previous ? haversineDistanceMeters(previous, nextPosition) : 0;
     const movementBearingDegrees =
       previous && movedDistance >= MIN_MOVEMENT_FOR_HEADING_METERS
@@ -485,13 +559,7 @@ export function useNavigation(options: UseNavigationOptions) {
       heading.value,
     );
     heading.value = sampleHeading;
-
-    const sanitizedSpeed = sanitizeGpsSpeedMetersPerSecond(sample.speed);
-    speedMetersPerSecond.value =
-      sanitizedSpeed !== null
-        ? sanitizedSpeed
-        : deriveGpsSpeedMetersPerSecond(movedDistance, elapsedMs);
-    accuracyMeters.value = accuracy;
+    accuracyMeters.value = effectiveAccuracy;
 
     persist();
     evaluateNavigation(nextPosition, {
@@ -796,6 +864,7 @@ export function useNavigation(options: UseNavigationOptions) {
     heading.value = null;
     speedMetersPerSecond.value = null;
     accuracyMeters.value = null;
+    resetPrecisionState();
     progress.value = null;
     gpsError.value = null;
     resetGpsStale();
@@ -873,6 +942,10 @@ export function useNavigation(options: UseNavigationOptions) {
     heading.value = snapshot.heading;
     speedMetersPerSecond.value = snapshot.speedMetersPerSecond;
     accuracyMeters.value = snapshot.accuracyMeters;
+    resetPrecisionState();
+    gnssRawAccuracyMeters.value = snapshot.accuracyMeters;
+    filteredAccuracyMeters.value = snapshot.accuracyMeters;
+    gnssQuality.value = classifyGnssQuality(snapshot.accuracyMeters);
     voiceEnabled.value = snapshot.voiceEnabled;
     rerouteCount.value = snapshot.rerouteCount;
     gpsError.value = null;
@@ -914,6 +987,7 @@ export function useNavigation(options: UseNavigationOptions) {
     heading.value = null;
     speedMetersPerSecond.value = null;
     accuracyMeters.value = null;
+    resetPrecisionState();
     progress.value = null;
     gpsError.value = null;
     gpsPending.value = false;
@@ -979,6 +1053,12 @@ export function useNavigation(options: UseNavigationOptions) {
     heading: readonly(heading),
     speedMetersPerSecond: readonly(speedMetersPerSecond),
     accuracyMeters: readonly(accuracyMeters),
+    gnssRawAccuracyMeters: readonly(gnssRawAccuracyMeters),
+    filteredAccuracyMeters: readonly(filteredAccuracyMeters),
+    gnssQuality: readonly(gnssQuality),
+    speedSource: readonly(speedSource),
+    speedConfidence: readonly(speedConfidence),
+    isStationary: readonly(isStationary),
     progress: readonly(progress),
     voiceEnabled: readonly(voiceEnabled),
     gpsError: readonly(gpsError),

@@ -443,6 +443,7 @@ async function installNavigationMocks(
             heading?: number | null;
             speed?: number | null;
             accuracy?: number | null;
+            speedAccuracy?: number | null;
             timestamp?: number;
           }) => void;
         }
@@ -454,9 +455,10 @@ async function installNavigationMocks(
             accuracy: sample.accuracy ?? 6,
             heading: sample.heading ?? null,
             speed: sample.speed ?? null,
+            speedAccuracy: sample.speedAccuracy ?? null,
           },
           timestamp: sample.timestamp ?? Date.now(),
-        } as GeolocationPosition;
+        } as unknown as GeolocationPosition;
         for (const watcher of state.watchers.values()) watcher.success(position);
       };
 
@@ -539,6 +541,8 @@ async function emitGeo(
     lon: number;
     heading?: number | null;
     speed?: number | null;
+    accuracy?: number | null;
+    speedAccuracy?: number | null;
     timestamp?: number;
   },
 ) {
@@ -926,8 +930,8 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await expect(dock).toBeVisible();
     await expect(tabBar).toBeVisible();
     await expect(visibleVersion).toBeVisible();
-    await expect(visibleVersion).toContainText('v0.5.1');
-    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.5.1');
+    await expect(visibleVersion).toContainText('v0.6.0');
+    await expect(visibleVersion).toHaveAttribute('title', 'Version 0.6.0');
     await expect(hiddenVersion).toBeHidden();
     await assertInsideViewport(page, visibleVersion, 'Version de l’application');
 
@@ -1628,7 +1632,14 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     };
     expect(to).toEqual(DESTINATION_LYON);
 
-    await emitGeo(page, { lat: from.lat, lon: from.lon, heading: 30, speed: 10 });
+    const geoBase = Date.now();
+    await emitGeo(page, {
+      lat: from.lat,
+      lon: from.lon,
+      heading: 30,
+      speed: 10,
+      timestamp: geoBase,
+    });
     await expect(page.locator('.nav-speed')).toContainText('36 km/h');
     await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
     await expect(page.locator('.nav-lanes .nav-lane')).toHaveCount(2);
@@ -1639,16 +1650,25 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await assertNavigationLayout(page);
     await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-navigation.png` });
 
-    // Sortie d’itinéraire : deux relevés consécutifs à ~450 m du tracé déclenchent le recalcul.
-    // Le déplacement reste plausible (< 1 km sur la fenêtre minimale de 2 s).
+    // Sortie d’itinéraire : un relevé isolé à ~450 m est d'abord écarté par le
+    // filtre robuste ; deux relevés cohérents confirment le repositionnement,
+    // puis le relevé suivant hors corridor déclenche le recalcul.
     const far = { lat: from.lat + 0.003, lon: from.lon - 0.004 };
-    await emitGeo(page, { ...far, heading: 30, speed: 10 });
+    await emitGeo(page, { ...far, heading: 30, speed: 10, timestamp: geoBase + 2000 });
     expect(requests).toHaveLength(2);
-    await emitGeo(page, { ...far, lat: far.lat + 0.0002, heading: 30, speed: 10 });
+    await emitGeo(page, { ...far, heading: 30, speed: 10, timestamp: geoBase + 3000 });
+    expect(requests).toHaveLength(2);
+    await emitGeo(page, {
+      ...far,
+      lat: far.lat + 0.0002,
+      heading: 30,
+      speed: 10,
+      timestamp: geoBase + 4000,
+    });
     await expect.poll(() => requests.length).toBe(3);
     const reroute = requests[2];
-    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(far.lat + 0.0002, 7);
-    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(far.lon, 7);
+    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(far.lat + 0.0002, 3);
+    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(far.lon, 3);
     expect(reroute.searchParams.get('toLat')).toBe('45.75781');
     expect(reroute.searchParams.get('toLon')).toBe('4.83201');
     expect(reroute.searchParams.get('profile')).toBe('car');
@@ -1665,10 +1685,16 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     expect(afterReroute.speech.at(-1)).toContain(MOCK_STREET_START);
 
     // Sur le nouvel itinéraire, la progression repart de zéro et affiche de nouveau les voies.
-    await emitGeo(page, { lat: far.lat + 0.0002, lon: far.lon, heading: 120, speed: 12.5 });
+    await emitGeo(page, {
+      lat: far.lat + 0.0002,
+      lon: far.lon,
+      heading: 120,
+      speed: 12.5,
+      timestamp: geoBase + 5000,
+    });
     await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
     await expect(page.locator('.nav-lanes .nav-lane')).toHaveCount(2);
-    await expect(page.locator('.nav-speed')).toContainText('45 km/h');
+    await expect(page.locator('.nav-speed')).toContainText(/4[4-6] km\/h/);
     await expectNavigationHeadingUp(page, 120);
     await page.waitForTimeout(900);
     await assertNavigationLayout(page);
@@ -1709,19 +1735,21 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await page.waitForTimeout(400);
     expect(requests, 'aucun recalcul lorsque le cap suit la route').toHaveLength(1);
 
-    // Demi-tour sur le même tracé : un premier relevé ne déclenche pas de recalcul.
-    const uTurnFirst = interpolate(from, mid, 0.32);
+    // Demi-tour sur le même tracé : progression lente et continue cohérente avec
+    // 10 m/s (≈ 2 m par relevé) pour que le filtre suive sans rejeter de saut.
+    // Un premier relevé à contre-sens ne déclenche pas de recalcul.
+    const uTurnFirst = interpolate(from, mid, 0.397);
     await emitGeo(page, { ...uTurnFirst, heading: wrongWayHeading, speed: 10 });
     await page.waitForTimeout(400);
     expect(requests, 'premier relevé à contre-sens sans recalcul immédiat').toHaveLength(1);
 
     // Deuxième relevé consécutif à contre-sens (toujours sur le tracé) : recalcul immédiat.
-    const uTurnSecond = interpolate(from, mid, 0.24);
+    const uTurnSecond = interpolate(from, mid, 0.394);
     await emitGeo(page, { ...uTurnSecond, heading: wrongWayHeading, speed: 10 });
     await expect.poll(() => requests.length).toBe(2);
     const reroute = requests[1];
-    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(uTurnSecond.lat, 7);
-    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(uTurnSecond.lon, 7);
+    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(uTurnSecond.lat, 4);
+    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(uTurnSecond.lon, 4);
     expect(reroute.searchParams.get('toLat')).toBe('45.75781');
     expect(reroute.searchParams.get('toLon')).toBe('4.83201');
     expect(reroute.searchParams.get('profile')).toBe('car');
@@ -1791,8 +1819,8 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await emitGeo(page, { ...deviatedPosition, heading: crossHeading, speed: 10 });
     await expect.poll(() => requests.length).toBe(2);
     const reroute = requests[1];
-    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(deviatedPosition.lat, 7);
-    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(deviatedPosition.lon, 7);
+    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(deviatedPosition.lat, 3);
+    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(deviatedPosition.lon, 3);
     expect(reroute.searchParams.get('toLat')).toBe('45.75781');
     expect(reroute.searchParams.get('toLon')).toBe('4.83201');
 
@@ -1846,7 +1874,15 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
       };
     };
 
-    await emitGeo(page, { ...interpolate(from, mid, 0.35), heading: routeHeading, speed: 10 });
+    // 35 m entre chaque relevé à 10 m/s : horodatage espacé de 3,5 s pour rester
+    // physiquement plausible et laisser le filtre suivre la trajectoire parallèle.
+    const geoBase = Date.now();
+    await emitGeo(page, {
+      ...interpolate(from, mid, 0.35),
+      heading: routeHeading,
+      speed: 10,
+      timestamp: geoBase,
+    });
     await page.waitForTimeout(200);
     expect(requests, 'aucun recalcul sur l’axe').toHaveLength(1);
 
@@ -1855,17 +1891,26 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
         ...parallelAt(0.35 + index * 0.05),
         heading: routeHeading,
         speed: 10,
+        timestamp: geoBase + index * 3500,
       });
     }
     await page.waitForTimeout(200);
     expect(requests, 'dérive latérale non encore confirmée').toHaveLength(1);
 
     const driftedPosition = parallelAt(0.55);
-    await emitGeo(page, { ...driftedPosition, heading: routeHeading, speed: 10 });
+    await emitGeo(page, {
+      ...driftedPosition,
+      heading: routeHeading,
+      speed: 10,
+      timestamp: geoBase + 4 * 3500,
+    });
     await expect.poll(() => requests.length).toBe(2);
     const reroute = requests[1];
-    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(driftedPosition.lat, 7);
-    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(driftedPosition.lon, 7);
+    const rerouteFrom = {
+      lat: Number(reroute.searchParams.get('fromLat')),
+      lon: Number(reroute.searchParams.get('fromLon')),
+    };
+    expect(haversineMeters(rerouteFrom, driftedPosition)).toBeLessThan(8);
     expect(reroute.searchParams.get('alternatives')).toBe('0');
 
     await expect(page.locator('.nav-notice-info')).toContainText('Itinéraire recalculé.');
@@ -1920,8 +1965,8 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await emitGeo(page, { ...reversedPosition, heading: routeHeading, speed: 1.5 });
     await expect.poll(() => requests.length).toBe(2);
     const reroute = requests[1];
-    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(reversedPosition.lat, 7);
-    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(reversedPosition.lon, 7);
+    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(reversedPosition.lat, 3);
+    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(reversedPosition.lon, 3);
     expect(reroute.searchParams.get('alternatives')).toBe('0');
 
     await expect(page.locator('.nav-notice-info')).toContainText('Itinéraire recalculé.');
@@ -2046,8 +2091,12 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await expect(page.locator('.nav-waiting-gps')).toContainText('Recherche du signal GPS…');
     expect((await readGeoMock(page)).speech).toEqual([MOCK_STREET_START]);
 
+    // Les positions éloignées sont confirmées par deux relevés cohérents
+    // espacés d'une seconde (horodatages contrôlés) : le filtre robuste rejette
+    // un saut isolé et ne réaligne la position qu'après confirmation.
+    const geoBase = Date.now();
     // Premier relevé sur la route : vitesse, prochaine manœuvre et voies
-    await emitGeo(page, { ...from, heading: 10, speed: 12.5 });
+    await emitGeo(page, { ...from, heading: 10, speed: 12.5, timestamp: geoBase });
     await expect(page.locator('.nav-speed')).toContainText('45 km/h');
     await expect(page.locator('.nav-instruction')).toHaveText(MOCK_STREET_TURN);
     await expect(page.locator('.nav-maneuver-distance')).toHaveText(`${Math.round(segmentAB)} m`);
@@ -2062,7 +2111,9 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-navigation.png` });
 
     // Seuil 500 m : annonce vocale arrondie « Dans 400 mètres… »
-    await emitGeo(page, { ...pointBefore(mid, from, 380), heading: 10, speed: 12.5 });
+    const nearTurn500 = pointBefore(mid, from, 380);
+    await emitGeo(page, { ...nearTurn500, heading: 10, speed: 12.5, timestamp: geoBase + 1000 });
+    await emitGeo(page, { ...nearTurn500, heading: 10, speed: 12.5, timestamp: geoBase + 2000 });
     await expect(page.locator('.nav-maneuver-distance')).toHaveText('380 m');
     await expect.poll(async () => (await readGeoMock(page)).speech.length).toBe(2);
     expect((await readGeoMock(page)).speech[1]).toBe(
@@ -2075,7 +2126,9 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await expect(page.locator('.nav-voice-btn')).toHaveAttribute('aria-label', 'Réactiver la voix');
     expect((await readGeoMock(page)).speechCancelled).toBeGreaterThanOrEqual(1);
 
-    await emitGeo(page, { ...pointBefore(mid, from, 160), heading: 10, speed: 12.5 });
+    const nearTurn200 = pointBefore(mid, from, 160);
+    await emitGeo(page, { ...nearTurn200, heading: 10, speed: 12.5, timestamp: geoBase + 3000 });
+    await emitGeo(page, { ...nearTurn200, heading: 10, speed: 12.5, timestamp: geoBase + 4000 });
     await expect(page.locator('.nav-maneuver-distance')).toHaveText('160 m');
     expect((await readGeoMock(page)).speech).toHaveLength(2);
 
@@ -2083,21 +2136,26 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await page.locator('.nav-voice-btn').click();
     await expect(page.locator('.nav-voice-btn')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('.nav-voice-btn')).toHaveAttribute('aria-label', 'Couper la voix');
-    await emitGeo(page, { ...pointBefore(mid, from, 20), heading: 10, speed: 12.5 });
+    const nearTurnNow = pointBefore(mid, from, 20);
+    await emitGeo(page, { ...nearTurnNow, heading: 10, speed: 12.5, timestamp: geoBase + 5000 });
+    await emitGeo(page, { ...nearTurnNow, heading: 10, speed: 12.5, timestamp: geoBase + 6000 });
     await expect(page.locator('.nav-maneuver-distance')).toHaveText('20 m');
     await expect.poll(async () => (await readGeoMock(page)).speech.length).toBe(3);
     expect((await readGeoMock(page)).speech[2]).toBe(MOCK_STREET_TURN);
 
     // Après le virage : direction la destination et cap transmis au marqueur/carte
     const afterTurn = interpolate(mid, to, 0.1);
-    await emitGeo(page, { ...afterTurn, heading: 90, speed: 20 });
+    await emitGeo(page, { ...afterTurn, heading: 90, speed: 20, timestamp: geoBase + 7000 });
+    await emitGeo(page, { ...afterTurn, heading: 90, speed: 20, timestamp: geoBase + 8000 });
     await expect(page.locator('.nav-instruction')).toHaveText('Direction Lyon');
     await expect(page.locator('.nav-lanes')).toHaveCount(0);
     await expectNavigationHeadingUp(page, 90);
     await expect(page.locator('.nav-speed')).toContainText('72 km/h');
 
     // Arrivée : panneau d’arrivée, annonce vocale et libération du suivi GPS
-    await emitGeo(page, { ...pointBefore(to, mid, 8), heading: 90, speed: 5 });
+    const nearArrival = pointBefore(to, mid, 8);
+    await emitGeo(page, { ...nearArrival, heading: 90, speed: 5, timestamp: geoBase + 9000 });
+    await emitGeo(page, { ...nearArrival, heading: 90, speed: 5, timestamp: geoBase + 10000 });
     await expect(page.locator('.nav-arrived')).toBeVisible();
     await expect(page.locator('.nav-arrived')).toContainText('Vous êtes arrivé');
     await expect(page.locator('.nav-arrived')).toContainText('Lyon');
@@ -2281,7 +2339,7 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     expect(geoState.watchOptions[0]).toMatchObject({
       enableHighAccuracy: true,
       timeout: 15000,
-      maximumAge: 1000,
+      maximumAge: 0,
     });
     expect(geoState.cleared).toHaveLength(1);
     expect(geoState.activeWatchers).toBe(1);
@@ -2327,7 +2385,8 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     expect(wakeState.wakeRequests).toEqual(['screen']);
 
     // Un recalcul conserve le verrou sans nouvelle demande. Sortie d’itinéraire
-    // plausible (≈ 150 m du tracé) pour ne pas être rejetée comme saut GPS.
+    // plausible (≈ 150 m du tracé) : premier relevé initiant le filtre, second
+    // cohérent confirmant l'écart hors corridor.
     const from = parseCoords(requests[0]);
     const mid = primaryMidpoint(from, DESTINATION_LYON);
     const far = { lat: mid.lat + 0.0015, lon: mid.lon + 0.0015 };
@@ -2339,8 +2398,16 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     expect(wakeState.activeWakeLocks).toBe(1);
     expect(wakeState.wakeRequests).toEqual(['screen']);
 
-    // Arrivée : l'écran peut s'éteindre.
-    await emitGeo(page, { ...DESTINATION_LYON, heading: 90, speed: 0 });
+    // Arrivée : deux relevés cohérents à destination (le filtre réaligne après
+    // confirmation du saut) ; l'écran peut alors s'éteindre.
+    const arrivalBase = Date.now() + 5000;
+    await emitGeo(page, { ...DESTINATION_LYON, heading: 90, speed: 0, timestamp: arrivalBase });
+    await emitGeo(page, {
+      ...DESTINATION_LYON,
+      heading: 90,
+      speed: 0,
+      timestamp: arrivalBase + 1000,
+    });
     await expect(page.locator('.nav-arrived')).toBeVisible();
     await expect.poll(async () => (await readGeoMock(page)).activeWakeLocks).toBe(0);
     wakeState = await readGeoMock(page);
@@ -2760,50 +2827,56 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     await expect(page.locator('.nav-overspeed')).toBeVisible();
     await expect(page.locator('.fr-user-marker--navigating')).toBeVisible();
 
-    // Échantillonne à chaque frame (60 i/s) la rotation de la carte et l'angle
-    // écran de la flèche : la carte pivote progressivement de 0° à 90°, tandis
-    // que la flèche doit rester alignée sur le haut de l'écran (cap en haut).
-    await page.evaluate(() => {
-      const w = window as unknown as {
-        __navArrowFrames: Array<{ t: number; angle: number; bearing: number }>;
-      };
-      w.__navArrowFrames = [];
-      const start = performance.now();
-      const record = () => {
-        const arrow = document.querySelector<HTMLElement>(
-          '.fr-user-marker--navigating .fr-user-marker-arrow',
-        );
-        const marker = arrow?.closest<HTMLElement>('.fr-user-marker');
-        if (arrow && marker) {
-          const match = /rotate\(([^)]+)deg\)/.exec(arrow.style.transform);
-          w.__navArrowFrames.push({
-            t: performance.now(),
-            angle: match ? Number(match[1]) : Number.NaN,
-            bearing: Number(marker.dataset.mapBearing),
-          });
-        }
-        if (performance.now() - start < 950) requestAnimationFrame(record);
-      };
-      requestAnimationFrame(record);
-    });
-
-    // Deuxième relevé une seconde plus tard, avec un virage à 90° : la pose est lissée.
+    // Deuxième relevé une seconde plus tard : saut isolé de 278 m, mémorisé
+    // comme candidat de réalignement par le filtre robuste (position inchangée).
     await emitGeo(page, {
       ...pointAlongRoute(routePoints, stepDistance),
-      heading: 90,
+      heading: 0,
       speed: speedMetersPerSecond,
       timestamp: base + 1000,
     });
-    await page.waitForTimeout(1050);
+    await page.waitForTimeout(150);
 
-    const frames = await page.evaluate(
-      () =>
-        (
-          window as unknown as {
-            __navArrowFrames: Array<{ t: number; angle: number; bearing: number }>;
+    // Troisième relevé une seconde plus tard, avec un virage à 90° : deux
+    // relevés cohérents à 1000 km/h confirment le réalignement, puis la carte
+    // pivote progressivement de 0° à 90° et la flèche reste alignée sur le haut
+    // de l'écran (cap en haut). L'émission est faite au début de la fenêtre
+    // d'échantillonnage pour ne pas dépendre de la latence Playwright.
+    const turnSample = {
+      ...pointAlongRoute(routePoints, stepDistance * 2),
+      heading: 90,
+      speed: speedMetersPerSecond,
+      timestamp: base + 2000,
+    };
+    const frames = await page.evaluate(async payload => {
+      type Frame = { t: number; angle: number; bearing: number };
+      const w = window as unknown as { __emitGeo: (sample: typeof payload) => void };
+      const recorded: Frame[] = [];
+      const start = performance.now();
+      w.__emitGeo(payload);
+      return await new Promise<Frame[]>(resolve => {
+        const record = () => {
+          const arrow = document.querySelector<HTMLElement>(
+            '.fr-user-marker--navigating .fr-user-marker-arrow',
+          );
+          const marker = arrow?.closest<HTMLElement>('.fr-user-marker');
+          if (arrow && marker) {
+            const match = /rotate\(([^)]+)deg\)/.exec(arrow.style.transform);
+            recorded.push({
+              t: performance.now(),
+              angle: match ? Number(match[1]) : Number.NaN,
+              bearing: Number(marker.dataset.mapBearing),
+            });
           }
-        ).__navArrowFrames,
-    );
+          if (performance.now() - start < 1600) {
+            requestAnimationFrame(record);
+          } else {
+            resolve(recorded);
+          }
+        };
+        requestAnimationFrame(record);
+      });
+    }, turnSample);
     expect(frames.length).toBeGreaterThan(10);
     let maxBearingStep = 0;
     let hasIntermediateBearing = false;
@@ -2834,7 +2907,7 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     // Poursuit à 1000 km/h jusqu'au dépassement de la destination (moins de 1 km après).
     const overshootIndex = Math.ceil(routeLength / stepDistance);
     expect(overshootIndex).toBeGreaterThanOrEqual(3);
-    for (let index = 2; index <= overshootIndex; index += 1) {
+    for (let index = 3; index <= overshootIndex; index += 1) {
       await emitGeo(page, {
         ...pointAlongRoute(routePoints, stepDistance * index),
         heading: 120,
@@ -3775,9 +3848,8 @@ test.describe('LogPoseMap 0.4.0 — Lecteur de musique local', () => {
 
     await page.goto('/tabs/explorer');
     await expect(page.getByRole('heading', { name: 'Explorer les lieux' })).toBeVisible();
-    const chip = page.locator('.category-chip');
-    await expect(chip).toContainText('Stations-service');
-    await expect(chip).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.category-chip')).toHaveCount(0);
+    await expect(page.getByText('Premier jalon')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Utiliser ma position' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Autour de la carte' })).toBeVisible();
     expect(requests, 'aucune requête sans action explicite').toHaveLength(0);
@@ -4048,6 +4120,112 @@ test.describe('LogPoseMap 0.4.0 — Lecteur de musique local', () => {
     });
     await expect(offline).toHaveCount(0);
     expect(requests.length).toBeGreaterThanOrEqual(2);
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('affiche la précision GNSS, maintient 0 km/h à l’arrêt et alerte si signal faible', async ({ page }, testInfo) => {
+    test.setTimeout(90_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const geoState = await readGeoMock(page);
+    expect(geoState.watchOptions.at(-1), 'suivi GPS sans reprise de cache').toMatchObject({
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 0,
+    });
+
+    const from = parseCoords(requests[0]);
+    const now = Date.now();
+
+    // Signal excellent et véhicule immobile avec faible bruit GPS -> 0 km/h stable.
+    await emitGeo(page, {
+      ...from,
+      accuracy: 4,
+      speed: 0.2,
+      speedAccuracy: 0.3,
+      timestamp: now,
+    });
+    await expect(page.locator('.nav-speed')).toHaveAttribute('data-gnss-quality', 'excellent');
+    await expect(page.locator('.nav-speed')).toContainText('0');
+    await expect(page.locator('.nav-gnss-poor')).toHaveCount(0);
+
+    await page.locator('.nav-dial-toggle').click();
+    const gnssDetail = page.locator('.nav-gnss-detail');
+    await expect(gnssDetail).toBeVisible();
+    await expect(gnssDetail).toContainText('Excellente');
+    await expect(gnssDetail).toContainText('±4 m');
+    await expect(gnssDetail).toContainText('GNSS Doppler');
+    await expect(gnssDetail).toContainText('À l’arrêt');
+    await assertInsideViewport(page, page.locator('.nav-dial-panel'), 'Détails speed-dial GNSS');
+    await assertNoHorizontalOverflow(page, page.locator('.nav-dial-panel'), 'Détails speed-dial GNSS');
+    await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-navigation-gnss.png` });
+
+    // Outlier précis isolé (~100 m latéralement, sous le garde-fou amont 500 m/s) :
+    // le filtre robuste le rejette, la progression et l'itinéraire ne bougent pas.
+    const remainingBefore = await page.locator('.nav-remaining-distance').textContent();
+    await emitGeo(page, {
+      lat: from.lat,
+      lon: from.lon + 0.0012,
+      accuracy: 5,
+      speed: null,
+      timestamp: now + 1500,
+    });
+    await expect(page.locator('.nav-remaining-distance')).toHaveText(remainingBefore ?? '');
+    await expect(page.locator('.nav-speed')).toHaveAttribute('data-gnss-quality', 'excellent');
+    await expect.poll(() => requests.length, 'aucun recalcul sur un outlier isolé').toBe(1);
+
+    // Retour sur la trajectoire puis signal GNSS faible (> 35 m) : la qualité
+    // reste celle du capteur (brute), la notice affiche la précision brute et
+    // le détail la précision filtrée, nettement plus faible que 58 m.
+    await emitGeo(page, {
+      lat: from.lat + 0.00001,
+      lon: from.lon,
+      accuracy: 58,
+      speed: null,
+      timestamp: now + 3000,
+    });
+    await expect(page.locator('.nav-speed')).toHaveAttribute('data-gnss-quality', 'poor');
+    const poorNotice = page.locator('.nav-gnss-poor');
+    await expect(poorNotice).toBeVisible();
+    await expect(poorNotice).toContainText('Précision GNSS faible');
+    await expect(poorNotice).toContainText('±58 m');
+    await expect(gnssDetail).toContainText('Faible');
+    const filteredAccuracyText = await gnssDetail.locator('.nav-gnss-accuracy').textContent();
+    expect(filteredAccuracyText).toMatch(/^±\d+ m$/);
+    const filteredAccuracy = Number.parseInt(filteredAccuracyText?.replace(/\D/g, '') ?? '', 10);
+    expect(filteredAccuracy).toBeGreaterThan(0);
+    expect(filteredAccuracy).toBeLessThan(58);
+    await assertInsideViewport(page, poorNotice, 'Notice GNSS faible');
+    await page.screenshot({ path: `e2e/screenshots/${testInfo.project.name}-navigation-gnss-poor.png` });
+
+    // Un relevé Doppler précis rétablit immédiatement qualité, vitesse et
+    // masque la notice de dégradation.
+    await emitGeo(page, {
+      lat: from.lat + 0.00001,
+      lon: from.lon,
+      accuracy: 4,
+      speed: 10,
+      speedAccuracy: 0.3,
+      timestamp: now + 4500,
+    });
+    await expect(page.locator('.nav-speed')).toHaveAttribute('data-gnss-quality', 'excellent');
+    await expect(page.locator('.nav-speed')).toContainText('36');
+    await expect(page.locator('.nav-gnss-poor')).toHaveCount(0);
+
     expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
   });
 });

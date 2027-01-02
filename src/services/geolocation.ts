@@ -22,7 +22,7 @@ export interface GeolocationAdapter {
 const DEFAULT_WATCH_OPTIONS: Required<GeolocationWatchOptions> = {
   enableHighAccuracy: true,
   timeout: 15000,
-  maximumAge: 1000,
+  maximumAge: 0,
 };
 
 function isPermissionDeniedError(error: unknown): boolean {
@@ -42,8 +42,12 @@ interface SamplePosition {
     latitude: number;
     longitude: number;
     accuracy?: number | null;
+    altitude?: number | null;
+    altitudeAccuracy?: number | null;
     heading?: number | null;
+    headingAccuracy?: number | null;
     speed?: number | null;
+    speedAccuracy?: number | null;
   };
   timestamp?: number;
 }
@@ -54,8 +58,12 @@ function toSample(position: SamplePosition): GeolocationSample {
     lat: coords.latitude,
     lon: coords.longitude,
     accuracy: finiteOrNull(coords.accuracy),
+    altitude: finiteOrNull(coords.altitude),
+    altitudeAccuracy: finiteOrNull(coords.altitudeAccuracy),
     heading: finiteOrNull(coords.heading),
+    headingAccuracy: finiteOrNull(coords.headingAccuracy),
     speed: finiteOrNull(coords.speed),
+    speedAccuracy: finiteOrNull(coords.speedAccuracy),
     timestamp: finiteOrNull(position.timestamp) ?? Date.now(),
   };
 }

@@ -13,6 +13,7 @@ import {
 } from 'lucide-vue-next';
 import type { NavigationGpsError, NavigationStatus } from '@/composables/useNavigation';
 import { fr } from '@/i18n/fr';
+import type { GnssQuality, SpeedConfidence, SpeedSource } from '@/types/geo';
 import {
   isOverspeeding,
   resolveDirectionCoherence,
@@ -36,6 +37,14 @@ const props = defineProps<{
   gpsError: NavigationGpsError;
   gpsPending: boolean;
   gpsStale?: boolean;
+  gnssQuality?: GnssQuality;
+  /** Précision horizontale estimée par le filtre de position (mètres). */
+  gnssAccuracyMeters?: number | null;
+  /** Précision horizontale brute annoncée par le capteur GNSS (mètres). */
+  gnssRawAccuracyMeters?: number | null;
+  speedSource?: SpeedSource;
+  speedConfidence?: SpeedConfidence;
+  isStationary?: boolean;
   notice: string;
   rerouteError: string;
   offline: boolean;
@@ -150,6 +159,37 @@ const showGpsError = computed(() => props.gpsError !== null);
 const showGpsStale = computed(
   () => props.gpsStale === true && !showGpsError.value && !arrived.value,
 );
+const resolvedGnssQuality = computed<GnssQuality>(() => props.gnssQuality ?? 'none');
+function formatGnssAccuracy(acc: number | null | undefined): string {
+  if (typeof acc !== 'number' || !Number.isFinite(acc) || acc < 0) return '';
+  return fr.navigation.gnss.accuracyValue.replace('{meters}', String(Math.round(acc)));
+}
+// Détail : précision filtrée (repli sur la précision brute si le filtre n'a pas encore d'estimation).
+const gnssAccuracyText = computed(() =>
+  formatGnssAccuracy(props.gnssAccuracyMeters ?? props.gnssRawAccuracyMeters),
+);
+// Notice de dégradation : la qualité du capteur est celle de la précision brute.
+const gnssRawAccuracyText = computed(() =>
+  formatGnssAccuracy(props.gnssRawAccuracyMeters ?? props.gnssAccuracyMeters),
+);
+const gnssQualityLabel = computed(() => fr.navigation.gnss.quality[resolvedGnssQuality.value]);
+const speedSourceLabel = computed(
+  () => fr.navigation.gnss.speedSource[props.speedSource ?? 'none'],
+);
+const showGnssPoor = computed(
+  () =>
+    resolvedGnssQuality.value === 'poor' &&
+    !props.simulation &&
+    !arrived.value &&
+    !showGpsError.value &&
+    !showGpsStale.value,
+);
+const gnssPoorText = computed(() =>
+  fr.navigation.gnss.poorNotice.replace(
+    '{accuracy}',
+    gnssRawAccuracyText.value || fr.routing.unavailableValue,
+  ),
+);
 const showRerouteError = computed(
   () => props.rerouteError.trim().length > 0 && !arrived.value,
 );
@@ -188,6 +228,7 @@ const hasNotices = computed(
     overspeed.value ||
     showGpsError.value ||
     showGpsStale.value ||
+    showGnssPoor.value ||
     showWaitingGps.value ||
     recalculating.value ||
     showOfflineNotice.value ||
@@ -268,6 +309,11 @@ function handleSimulationTimeScaleChange(event: Event) {
           <span class="nav-notice-text">{{ fr.navigation.gpsStale }}</span>
         </div>
 
+        <div v-if="showGnssPoor" class="nav-notice nav-gnss-poor" role="status" aria-live="polite">
+          <LocateFixed :size="15" aria-hidden="true" />
+          <span class="nav-notice-text">{{ gnssPoorText }}</span>
+        </div>
+
         <div v-if="showGpsError" class="nav-notice nav-gps-error" role="alert">
           <LocateFixed :size="15" aria-hidden="true" />
           <span class="nav-notice-text">
@@ -327,6 +373,8 @@ function handleSimulationTimeScaleChange(event: Event) {
             class="nav-speed"
             :class="{ 'nav-speed--overspeed': overspeed }"
             :style="speedGaugeStyle"
+            :data-gnss-quality="resolvedGnssQuality"
+            :data-speed-source="props.speedSource ?? 'none'"
             role="img"
             :aria-label="speedAriaLabel"
           >
@@ -396,6 +444,23 @@ function handleSimulationTimeScaleChange(event: Event) {
                   <i class="nav-coherence-swatch nav-coherence-swatch--route" />
                   {{ fr.navigation.directionCoherence.routeLegend }}
                 </span>
+              </span>
+            </div>
+
+            <div
+              class="nav-gnss-detail"
+              :class="`nav-gnss-detail--${resolvedGnssQuality}`"
+            >
+              <span class="nav-metric-label">{{ fr.navigation.gnss.label }}</span>
+              <span class="nav-gnss-value">
+                <span class="nav-gnss-dot" aria-hidden="true" />
+                <span>{{ gnssQualityLabel }}</span>
+                <span v-if="gnssAccuracyText" class="nav-gnss-accuracy">{{ gnssAccuracyText }}</span>
+              </span>
+              <span class="nav-metric-label">{{ fr.navigation.gnss.speedSourceLabel }}</span>
+              <span class="nav-gnss-source">
+                {{ speedSourceLabel }}
+                <template v-if="props.isStationary"> · {{ fr.navigation.gnss.stationary }}</template>
               </span>
             </div>
 
@@ -797,6 +862,65 @@ function handleSimulationTimeScaleChange(event: Event) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+.nav-gnss-detail {
+  --gnss-color: #94a3b8;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 3px 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.nav-gnss-detail--excellent {
+  --gnss-color: #0d9488;
+}
+
+.nav-gnss-detail--good {
+  --gnss-color: #16a34a;
+}
+
+.nav-gnss-detail--fair {
+  --gnss-color: #d97706;
+}
+
+.nav-gnss-detail--poor {
+  --gnss-color: #e11d48;
+}
+
+.nav-gnss-value,
+.nav-gnss-source {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  font-weight: 700;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-gnss-accuracy {
+  color: var(--muted);
+  font-weight: 650;
+}
+
+.nav-gnss-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gnss-color);
+  flex-shrink: 0;
+}
+
+.nav-gnss-poor {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
 }
 
 .nav-coherence-swatch {

@@ -142,7 +142,7 @@ describe('createGeolocationAdapter', () => {
     expect(receivedOptions).toEqual({
       enableHighAccuracy: true,
       timeout: 5000,
-      maximumAge: 1000,
+      maximumAge: 0,
     });
 
     callbacks.success?.({
@@ -160,8 +160,12 @@ describe('createGeolocationAdapter', () => {
       lat: 45.76,
       lon: 4.83,
       accuracy: 10,
+      altitude: null,
+      altitudeAccuracy: null,
       heading: 90,
+      headingAccuracy: null,
       speed: 12.5,
+      speedAccuracy: null,
       timestamp: 1700000000000,
     });
 
@@ -252,8 +256,12 @@ describe('createGeolocationAdapter', () => {
       lat: 45.75,
       lon: 4.85,
       accuracy: 6,
+      altitude: null,
+      altitudeAccuracy: null,
       heading: null,
+      headingAccuracy: null,
       speed: null,
+      speedAccuracy: null,
       timestamp: 1700000002000,
     });
 
@@ -263,6 +271,119 @@ describe('createGeolocationAdapter', () => {
     handle.remove();
     await Promise.resolve();
     expect(mocks.clearWatch).toHaveBeenCalledWith({ id: 'watch-native-1' });
+  });
+
+  it('web: watchPosition extrait toutes les métadonnées GNSS non nulles (vitesse, cap, altitude)', () => {
+    const callbacks: { success?: PositionCallback } = {};
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: {
+        watchPosition: (success: PositionCallback) => {
+          callbacks.success = success;
+          return 11;
+        },
+        clearWatch: vi.fn(),
+      },
+    });
+    const onSample = vi.fn();
+    const handle = createGeolocationAdapter().watchPosition(onSample);
+    callbacks.success?.({
+      coords: {
+        latitude: 45.764,
+        longitude: 4.8357,
+        accuracy: 4.5,
+        altitude: 172.3,
+        altitudeAccuracy: 2.8,
+        heading: 137.5,
+        headingAccuracy: 9.2,
+        speed: 18.4,
+        speedAccuracy: 0.6,
+      },
+      timestamp: 1700000005000,
+    } as unknown as GeolocationPosition);
+    expect(onSample).toHaveBeenCalledWith({
+      lat: 45.764,
+      lon: 4.8357,
+      accuracy: 4.5,
+      altitude: 172.3,
+      altitudeAccuracy: 2.8,
+      heading: 137.5,
+      headingAccuracy: 9.2,
+      speed: 18.4,
+      speedAccuracy: 0.6,
+      timestamp: 1700000005000,
+    });
+    handle.remove();
+
+    // Valeurs non finies neutralisées et horodatage de repli.
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1700000099000);
+    callbacks.success?.(null as unknown as GeolocationPosition);
+    callbacks.success?.({
+      coords: {
+        latitude: 45.764,
+        longitude: 4.8357,
+        accuracy: Number.NaN,
+        altitude: Number.POSITIVE_INFINITY,
+        altitudeAccuracy: null,
+        heading: Number.NaN,
+        headingAccuracy: undefined,
+        speed: Number.NaN,
+        speedAccuracy: -1,
+      },
+      timestamp: Number.NaN,
+    } as unknown as GeolocationPosition);
+    nowSpy.mockRestore();
+  });
+
+  it('native: watchPosition extrait toutes les métadonnées GNSS non nulles', async () => {
+    mocks.isNativePlatform.mockReturnValue(true);
+    mocks.checkPermissions.mockResolvedValue({ location: 'granted', coarseLocation: 'granted' });
+    const callbacks: { native?: (position: unknown, error?: unknown) => void } = {};
+    mocks.watchPosition.mockImplementation(
+      async (_options: unknown, callback: typeof callbacks.native) => {
+        callbacks.native = callback;
+        return 'watch-native-meta';
+      },
+    );
+    mocks.clearWatch.mockResolvedValue(undefined);
+    vi.spyOn(Date, 'now').mockReturnValue(1700000012000);
+
+    const onSample = vi.fn();
+    const handle = createGeolocationAdapter().watchPosition(onSample);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    callbacks.native?.(
+      {
+        coords: {
+          latitude: 48.8566,
+          longitude: 2.3522,
+          accuracy: 3.2,
+          altitude: 35.5,
+          altitudeAccuracy: 1.5,
+          heading: 270,
+          headingAccuracy: 12,
+          speed: 33.3,
+          speedAccuracy: 0.9,
+        },
+        timestamp: Number.NaN,
+      },
+      null,
+    );
+    expect(onSample).toHaveBeenCalledWith({
+      lat: 48.8566,
+      lon: 2.3522,
+      accuracy: 3.2,
+      altitude: 35.5,
+      altitudeAccuracy: 1.5,
+      heading: 270,
+      headingAccuracy: 12,
+      speed: 33.3,
+      speedAccuracy: 0.9,
+      timestamp: 1700000012000,
+    });
+    handle.remove();
+    await Promise.resolve();
   });
 
   it('native: watchPosition signale denied si la permission reste refusée', async () => {

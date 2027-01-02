@@ -40,7 +40,15 @@ export interface GeolocationSample {
   heading: number | null;
   speed: number | null;
   timestamp: number;
+  altitude?: number | null;
+  altitudeAccuracy?: number | null;
+  speedAccuracy?: number | null;
+  headingAccuracy?: number | null;
 }
+
+export type GnssQuality = 'excellent' | 'good' | 'fair' | 'poor' | 'none';
+export type SpeedSource = 'gnss' | 'fused' | 'derived' | 'none';
+export type SpeedConfidence = 'high' | 'medium' | 'low' | 'none';
 
 export interface GeolocationWatchOptions {
   enableHighAccuracy?: boolean;

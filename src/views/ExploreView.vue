@@ -213,21 +213,6 @@ onBeforeUnmount(() => {
             <p class="explore-subtitle">{{ fr.explore.subtitle }}</p>
           </header>
 
-          <section class="surface explore-section" aria-labelledby="explore-category-title">
-            <h2 id="explore-category-title" class="section-title">{{ fr.explore.categoryLabel }}</h2>
-            <div class="category-row">
-              <button
-                type="button"
-                class="category-chip category-chip--active"
-                aria-pressed="true"
-              >
-                <Fuel :size="16" aria-hidden="true" />
-                <span>{{ fr.explore.categoryFuel }}</span>
-              </button>
-            </div>
-            <p class="explore-hint">{{ fr.explore.categoryNote }}</p>
-          </section>
-
           <section class="surface explore-section" aria-labelledby="explore-location-title">
             <h2 id="explore-location-title" class="section-title">
               {{ fr.explore.locationTitle }}
@@ -496,32 +481,6 @@ onBeforeUnmount(() => {
   font-size: 14px;
   font-weight: 700;
   color: var(--ink);
-}
-
-.category-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.category-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 38px;
-  padding: 8px 14px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 650;
-}
-
-.category-chip--active {
-  background: var(--primary-soft);
-  border-color: var(--primary);
-  color: var(--primary-strong);
 }
 
 .explore-hint {

@@ -446,4 +446,92 @@ describe('NavigationPanel', () => {
     const online = mountPanel({ offline: false });
     expect(online.find('.nav-notices').exists()).toBe(false);
   });
+
+  it('affiche qualité GNSS, précision filtrée, source et état stationnaire dans le speed-dial', async () => {
+    const wrapper = mountPanel({
+      gnssQuality: 'excellent',
+      gnssAccuracyMeters: 4,
+      gnssRawAccuracyMeters: 4,
+      speedSource: 'gnss',
+      speedConfidence: 'high',
+      isStationary: true,
+      speedMetersPerSecond: 0,
+    });
+    const speed = wrapper.find('.nav-speed');
+    expect(speed.attributes('data-gnss-quality')).toBe('excellent');
+    expect(speed.attributes('data-speed-source')).toBe('gnss');
+    expect(wrapper.find('.nav-gnss-poor').exists()).toBe(false);
+
+    await wrapper.find('.nav-dial-toggle').trigger('click');
+    const detail = wrapper.find('.nav-gnss-detail');
+    expect(detail.isVisible()).toBe(true);
+    expect(detail.classes()).toContain('nav-gnss-detail--excellent');
+    expect(detail.text()).toContain(fr.navigation.gnss.quality.excellent);
+    expect(detail.find('.nav-gnss-accuracy').text()).toBe(
+      fr.navigation.gnss.accuracyValue.replace('{meters}', '4'),
+    );
+    expect(detail.text()).toContain(fr.navigation.gnss.speedSource.gnss);
+    expect(detail.text()).toContain(fr.navigation.gnss.stationary);
+  });
+
+  it('distingue précision filtrée (détail) et précision brute (notice GNSS faible)', async () => {
+    const wrapper = mountPanel({
+      gnssQuality: 'poor',
+      gnssAccuracyMeters: 7,
+      gnssRawAccuracyMeters: 58,
+      speedSource: 'derived',
+      speedMetersPerSecond: 12,
+    });
+    const speed = wrapper.find('.nav-speed');
+    expect(speed.attributes('data-gnss-quality')).toBe('poor');
+    expect(speed.attributes('data-speed-source')).toBe('derived');
+
+    const poor = wrapper.find('.nav-gnss-poor');
+    expect(poor.exists()).toBe(true);
+    expect(poor.attributes('role')).toBe('status');
+    expect(poor.text()).toContain(
+      fr.navigation.gnss.poorNotice.replace('{accuracy}', '±58 m'),
+    );
+    expect(poor.text()).not.toContain('±7 m');
+
+    await wrapper.find('.nav-dial-toggle').trigger('click');
+    const detail = wrapper.find('.nav-gnss-detail');
+    expect(detail.classes()).toContain('nav-gnss-detail--poor');
+    expect(detail.text()).toContain(fr.navigation.gnss.quality.poor);
+    expect(detail.find('.nav-gnss-accuracy').text()).toBe('±7 m');
+    expect(detail.text()).toContain(fr.navigation.gnss.speedSource.derived);
+    expect(detail.text()).not.toContain(fr.navigation.gnss.stationary);
+  });
+
+  it('replie la précision du détail et de la notice sur la valeur disponible', async () => {
+    const rawOnly = mountPanel({ gnssQuality: 'poor', gnssRawAccuracyMeters: 58 });
+    expect(rawOnly.find('.nav-gnss-poor').text()).toContain('±58 m');
+    await rawOnly.find('.nav-dial-toggle').trigger('click');
+    expect(rawOnly.find('.nav-gnss-accuracy').text()).toBe('±58 m');
+
+    const filteredOnly = mountPanel({ gnssQuality: 'poor', gnssAccuracyMeters: 58 });
+    expect(filteredOnly.find('.nav-gnss-poor').text()).toContain('±58 m');
+    await filteredOnly.find('.nav-dial-toggle').trigger('click');
+    expect(filteredOnly.find('.nav-gnss-accuracy').text()).toBe('±58 m');
+
+    const missing = mountPanel({ gnssQuality: 'none', gnssAccuracyMeters: null });
+    expect(missing.find('.nav-gnss-poor').exists()).toBe(false);
+    await missing.find('.nav-dial-toggle').trigger('click');
+    expect(missing.find('.nav-gnss-accuracy').exists()).toBe(false);
+    expect(missing.find('.nav-gnss-detail').text()).toContain(
+      fr.navigation.gnss.quality.none,
+    );
+    expect(missing.find('.nav-gnss-detail').text()).toContain(
+      fr.navigation.gnss.speedSource.none,
+    );
+  });
+
+  it('masque la notice GNSS faible en simulation, à l’arrivée, en erreur GPS ou GPS obsolète', () => {
+    const base = { gnssQuality: 'poor' as const, gnssRawAccuracyMeters: 58 };
+    expect(mountPanel(base).find('.nav-gnss-poor').exists()).toBe(true);
+    expect(mountPanel({ ...base, simulation: true }).find('.nav-gnss-poor').exists()).toBe(false);
+    expect(mountPanel({ ...base, status: 'arrived' }).find('.nav-gnss-poor').exists()).toBe(false);
+    expect(mountPanel({ ...base, gpsError: 'denied' }).find('.nav-gnss-poor').exists()).toBe(false);
+    expect(mountPanel({ ...base, gpsStale: true }).find('.nav-gnss-poor').exists()).toBe(false);
+  });
 });

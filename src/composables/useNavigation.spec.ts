@@ -20,9 +20,11 @@ import type {
   GeolocationWatchCallback,
   GeolocationWatchError,
   GeolocationWatchErrorCallback,
+  GeolocationWatchOptions,
   MapCoords,
 } from '@/types/geo';
 import type { RouteDestination, RouteOption, RouteStep } from '@/types/routing';
+import { haversineDistanceMeters } from '@/utils/navigation';
 import { useNavigation, type NavigationRoutingContext } from './useNavigation';
 
 const A: MapCoords = { lat: 45.76, lon: 4.83 };
@@ -95,6 +97,7 @@ interface SetupOptions {
   simulationTickMs?: number;
   route?: RouteOption;
   destination?: RouteDestination;
+  watchOptions?: GeolocationWatchOptions;
   offRouteConfirmations?: number;
   offRouteThresholdMeters?: number;
   wrongWayConfirmations?: number;
@@ -172,6 +175,7 @@ function setup(options: SetupOptions = {}) {
     reverseProgressMinRegressionMeters: options.reverseProgressMinRegressionMeters,
     progressBackwardToleranceMeters: options.progressBackwardToleranceMeters,
     progressForwardToleranceMeters: options.progressForwardToleranceMeters,
+    watchOptions: options.watchOptions,
   });
 
   function emitSample(overrides: Partial<GeolocationSample> = {}) {
@@ -289,7 +293,7 @@ describe('useNavigation', () => {
     expect(watchPosition.mock.calls[0][2]).toEqual({
       enableHighAccuracy: true,
       timeout: 15000,
-      maximumAge: 1000,
+      maximumAge: 0,
     });
     expect(voice.speak).toHaveBeenCalledWith(step0.verbalInstruction, { interrupt: true });
 
@@ -378,7 +382,7 @@ describe('useNavigation', () => {
     expect(navigation.status.value).toBe('recalculating');
     expect(navigation.notice.value).toBe(fr.navigation.rerouting);
     expect(calculateRoute.mock.calls[0][0]).toMatchObject({
-      from: { lat: far.lat + 0.0001, lon: far.lon },
+      from: { lat: expect.closeTo(far.lat + 0.0001, 3), lon: far.lon },
       to: destination.coords,
       profile: 'car',
       alternatives: 0,
@@ -697,7 +701,7 @@ describe('useNavigation', () => {
   });
 
   it('détecte un recul lent sans cap GPS quand le déplacement reste sous 2 m par relevé', async () => {
-    const { navigation, calculateRoute, emitSample, start } = setup();
+    const { navigation, calculateRoute, emitSample, advanceTime, start } = setup();
     calculateRoute.mockResolvedValue([reroutedRoute]);
     start();
 
@@ -705,14 +709,115 @@ describe('useNavigation', () => {
     const startLat = A.lat + 0.0025;
     emitSample({ lat: startLat, lon: A.lon, heading: null, speed: 10 });
     for (let index = 1; index <= 5; index += 1) {
+      advanceTime(1000);
       emitSample({ lat: startLat - stepLat * index, lon: A.lon, heading: null, speed: 10 });
     }
     expect(navigation.heading.value).toBeNull();
     expect(calculateRoute).not.toHaveBeenCalled();
     // ~9 m de recul cumulé : seuil de régression atteint au sixième recul.
+    advanceTime(1000);
     emitSample({ lat: startLat - stepLat * 6, lon: A.lon, heading: null, speed: 10 });
     expect(calculateRoute).toHaveBeenCalledTimes(1);
     await flushPromises();
+  });
+
+  it('expose la qualité GNSS, la source de vitesse et maintient 0 km/h à l’arrêt (0.6.0)', () => {
+    const { navigation, emitSample, start } = setup();
+    start();
+
+    emitSample({ lat: A.lat, lon: A.lon, accuracy: 4, speed: 0.2, speedAccuracy: 0.3 });
+    expect(navigation.gnssQuality.value).toBe('excellent');
+    expect(navigation.gnssRawAccuracyMeters.value).toBe(4);
+    expect(navigation.speedMetersPerSecond.value).toBe(0);
+    expect(navigation.isStationary.value).toBe(true);
+    expect(navigation.speedSource.value).toBe('gnss');
+
+    emitSample({ lat: A.lat + 0.000005, lon: A.lon, accuracy: 45, speed: null });
+    expect(navigation.gnssQuality.value).toBe('poor');
+    expect(navigation.gnssRawAccuracyMeters.value).toBe(45);
+
+    navigation.stop();
+    expect(navigation.gnssQuality.value).toBe('none');
+    expect(navigation.speedSource.value).toBe('none');
+    expect(navigation.isStationary.value).toBe(false);
+  });
+
+  it('conserve la vitesse exacte et la qualité GNSS du simulateur en simulation (0.6.0)', () => {
+    const { navigation } = setup();
+    expect(navigation.startSimulation({ route, destination })).toBe(true);
+    expect(['excellent', 'good']).toContain(navigation.gnssQuality.value);
+    expect(navigation.speedSource.value).toBe('gnss');
+    expect(navigation.speedConfidence.value).toBe('high');
+    navigation.stop();
+  });
+
+  it('transmet des options de suivi personnalisées sans reprise de cache GPS', () => {
+    const custom = setup({
+      watchOptions: { enableHighAccuracy: false, timeout: 5000, maximumAge: 250 },
+    });
+    custom.start();
+    expect(custom.watchPosition.mock.calls[0][2]).toEqual({
+      enableHighAccuracy: false,
+      timeout: 5000,
+      maximumAge: 250,
+    });
+  });
+
+  it('lisse la position, expose précision filtrée et brute et bascule de source de vitesse (0.6.0)', () => {
+    const base = 1_700_000_000_000;
+    const { navigation, emitSample, advanceTime, start } = setup({ startTime: base });
+    start();
+    const stepNorth = 8 / 111_320;
+    emitSample({ lat: A.lat, lon: A.lon, accuracy: 10, timestamp: base });
+    expect(navigation.position.value).toEqual(A);
+    expect(navigation.gnssQuality.value).toBe('good');
+    expect(navigation.gnssRawAccuracyMeters.value).toBe(10);
+    expect(navigation.filteredAccuracyMeters.value).toBe(10);
+    expect(navigation.accuracyMeters.value).toBe(10);
+
+    advanceTime(1000);
+    const noisy = { lat: A.lat + stepNorth, lon: A.lon };
+    emitSample({ lat: noisy.lat, lon: noisy.lon, accuracy: 10, speed: null, timestamp: base + 1000 });
+    const rawOffset = haversineDistanceMeters(A, noisy);
+    const filteredOffset = haversineDistanceMeters(A, navigation.position.value!);
+    expect(filteredOffset).toBeGreaterThan(0);
+    expect(filteredOffset).toBeLessThan(rawOffset * 0.6);
+    expect(navigation.gnssRawAccuracyMeters.value).toBe(10);
+    expect(navigation.filteredAccuracyMeters.value!).toBeLessThan(10);
+    expect(navigation.accuracyMeters.value).toBe(navigation.filteredAccuracyMeters.value);
+    expect(navigation.gnssQuality.value).toBe('good');
+    expect(navigation.speedSource.value).toBe('derived');
+
+    advanceTime(1000);
+    emitSample({
+      lat: A.lat + stepNorth * 2,
+      lon: A.lon,
+      accuracy: 5,
+      speed: 2.9,
+      speedAccuracy: 0.4,
+      timestamp: base + 2000,
+    });
+    expect(navigation.gnssQuality.value).toBe('excellent');
+    expect(['gnss', 'fused']).toContain(navigation.speedSource.value);
+    expect(navigation.speedConfidence.value).toBe('high');
+
+    advanceTime(1000);
+    emitSample({
+      lat: A.lat + stepNorth * 2 + 2 / 111_320,
+      lon: A.lon,
+      accuracy: 58,
+      speed: null,
+      timestamp: base + 3000,
+    });
+    expect(navigation.gnssQuality.value).toBe('poor');
+    expect(navigation.gnssRawAccuracyMeters.value).toBe(58);
+    expect(navigation.filteredAccuracyMeters.value!).toBeLessThan(58);
+    expect(navigation.filteredAccuracyMeters.value!).toBeGreaterThanOrEqual(2);
+
+    navigation.stop();
+    expect(navigation.filteredAccuracyMeters.value).toBeNull();
+    expect(navigation.gnssRawAccuracyMeters.value).toBeNull();
+    expect(navigation.gnssQuality.value).toBe('none');
   });
 
   it('force traffic=false pour les profils non motorisés lors du recalcul', async () => {
@@ -929,7 +1034,9 @@ describe('useNavigation', () => {
     emitSample({ lat: A.lat + 0.02, lon: A.lon, timestamp: base + 1100 });
     expect(navigation.position.value).toEqual(A);
 
-    // 1000 km/h (≈ 278 m/s) : accepté, vitesse dérivée du déplacement.
+    // Saut isolé de ~1 km (≈ 1000 km/h sur 3,6 s), sous le garde-fou amont
+    // (500 m/s) mais incohérent avec la trajectoire : le filtre robuste ne
+    // téléporte pas la position sur un unique relevé précis.
     advanceTime(2600);
     emitSample({
       lat: A.lat + 0.009,
@@ -938,12 +1045,24 @@ describe('useNavigation', () => {
       speed: null,
       timestamp: base + 3700,
     });
-    expect(navigation.position.value).toEqual({ lat: A.lat + 0.009, lon: A.lon });
-    expect(navigation.speedMetersPerSecond.value).not.toBeNull();
-    expect(navigation.speedMetersPerSecond.value!).toBeGreaterThan(270);
-    expect(navigation.speedMetersPerSecond.value!).toBeLessThan(285);
+    expect(haversineDistanceMeters(A, navigation.position.value!)).toBeLessThan(20);
     expect(navigation.gpsPending.value).toBe(false);
     expect(navigation.gpsStale.value).toBe(false);
+    expect(navigation.filteredAccuracyMeters.value).not.toBeNull();
+    expect(Number.isFinite(navigation.filteredAccuracyMeters.value!)).toBe(true);
+    expect(navigation.filteredAccuracyMeters.value!).toBeGreaterThanOrEqual(2);
+
+    // Retour sur la trajectoire : le candidat isolé est écarté, la position
+    // reste proche de A et le relevé reste accepté.
+    advanceTime(1000);
+    emitSample({
+      lat: A.lat + 0.0001,
+      lon: A.lon,
+      accuracy: 5,
+      speed: 10,
+      timestamp: base + 4700,
+    });
+    expect(haversineDistanceMeters(A, navigation.position.value!)).toBeLessThan(30);
     navigation.stop();
   });
 

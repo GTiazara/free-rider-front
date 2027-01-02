@@ -635,8 +635,17 @@ describe('MapView (intégration)', () => {
     await wrapper.find('.nav-voice-btn').trigger('click');
     expect(mockVoiceCancel).toHaveBeenCalled();
 
-    // ~2,5 km en ~7 s : déplacement cohérent (~356 m/s) accepté par le filtre anti-saut.
+    // ~2,5 km en ~7 s : sous le garde-fou amont (500 m/s) mais incohérent avec la
+    // prédiction, le premier relevé est mémorisé comme candidat sans téléporter la
+    // position (pas d'arrivée prématurée sur un saut isolé).
     onSample({ lat: lyon.lat, lon: lyon.lon, accuracy: 5, heading: 0, speed: 0, timestamp: 7000 });
+    await flushPromises();
+    expect(wrapper.find('.nav-arrived').exists()).toBe(false);
+
+    // Relevé suivant cohérent au même endroit, après un délai compatible avec le
+    // garde-fou de déplacement (500 m/s) : le réalignement est confirmé et
+    // l'arrivée est détectée.
+    onSample({ lat: lyon.lat, lon: lyon.lon, accuracy: 5, heading: 0, speed: 0, timestamp: 13000 });
     await flushPromises();
     expect(wrapper.find('.nav-arrived').exists()).toBe(true);
     expect(wrapper.find('.nav-arrived').text()).toContain(fr.navigation.arrivedTitle);
@@ -710,7 +719,7 @@ describe('MapView (intégration)', () => {
 
     expect(mockCalculateRoute).toHaveBeenCalledTimes(2);
     expect(mockCalculateRoute.mock.calls[1][0]).toMatchObject({
-      from: { lat: far.lat + 0.0001, lon: far.lon },
+      from: { lat: expect.closeTo(far.lat + 0.0001, 3), lon: far.lon },
       to: { lat: lyon.lat, lon: lyon.lon },
       profile: 'car',
       alternatives: 0,

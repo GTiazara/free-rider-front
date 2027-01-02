@@ -109,13 +109,12 @@ describe('ExploreView (intégration)', () => {
     wrapper = null;
   });
 
-  it('affiche la page sans solliciter le GPS ni le réseau, avec la catégorie active', async () => {
+  it('affiche la page sans solliciter le GPS ni le réseau, sans sélecteur de catégorie', async () => {
     const view = await mountExplore();
 
     expect(view.find('h1').text()).toBe(fr.explore.title);
-    const chip = view.find('.category-chip');
-    expect(chip.text()).toContain(fr.explore.categoryFuel);
-    expect(chip.attributes('aria-pressed')).toBe('true');
+    expect(view.find('.category-chip').exists()).toBe(false);
+    expect(view.text()).not.toContain('Premier jalon');
     expect(view.text()).toContain(fr.explore.useMyLocation);
     expect(view.text()).toContain(fr.explore.useMapCenter);
     expect(view.find('#explore-search-input').exists()).toBe(false);
