@@ -93,6 +93,24 @@ interface SetupOptions {
   startTime?: number;
   simulationTimeScale?: number;
   simulationTickMs?: number;
+  route?: RouteOption;
+  destination?: RouteDestination;
+  offRouteConfirmations?: number;
+  offRouteThresholdMeters?: number;
+  wrongWayConfirmations?: number;
+  wrongWayAngleDegrees?: number;
+  wrongWayMinSpeedMetersPerSecond?: number;
+  directionDeviationConfirmations?: number;
+  directionDeviationAngleDegrees?: number;
+  directionDeviationMinSpeedMetersPerSecond?: number;
+  routeDriftConfirmations?: number;
+  routeDriftThresholdMeters?: number;
+  routeDriftMinSpeedMetersPerSecond?: number;
+  reverseProgressConfirmations?: number;
+  reverseProgressMaxSpeedMetersPerSecond?: number;
+  reverseProgressMinRegressionMeters?: number;
+  progressBackwardToleranceMeters?: number;
+  progressForwardToleranceMeters?: number;
 }
 
 function setup(options: SetupOptions = {}) {
@@ -138,6 +156,22 @@ function setup(options: SetupOptions = {}) {
     gpsStaleTimeoutMs: options.gpsStaleTimeoutMs,
     simulationTimeScale: options.simulationTimeScale,
     simulationTickMs: options.simulationTickMs,
+    offRouteConfirmations: options.offRouteConfirmations,
+    offRouteThresholdMeters: options.offRouteThresholdMeters,
+    wrongWayConfirmations: options.wrongWayConfirmations,
+    wrongWayAngleDegrees: options.wrongWayAngleDegrees,
+    wrongWayMinSpeedMetersPerSecond: options.wrongWayMinSpeedMetersPerSecond,
+    directionDeviationConfirmations: options.directionDeviationConfirmations,
+    directionDeviationAngleDegrees: options.directionDeviationAngleDegrees,
+    directionDeviationMinSpeedMetersPerSecond: options.directionDeviationMinSpeedMetersPerSecond,
+    routeDriftConfirmations: options.routeDriftConfirmations,
+    routeDriftThresholdMeters: options.routeDriftThresholdMeters,
+    routeDriftMinSpeedMetersPerSecond: options.routeDriftMinSpeedMetersPerSecond,
+    reverseProgressConfirmations: options.reverseProgressConfirmations,
+    reverseProgressMaxSpeedMetersPerSecond: options.reverseProgressMaxSpeedMetersPerSecond,
+    reverseProgressMinRegressionMeters: options.reverseProgressMinRegressionMeters,
+    progressBackwardToleranceMeters: options.progressBackwardToleranceMeters,
+    progressForwardToleranceMeters: options.progressForwardToleranceMeters,
   });
 
   function emitSample(overrides: Partial<GeolocationSample> = {}) {
@@ -177,7 +211,11 @@ function setup(options: SetupOptions = {}) {
     advanceTime: (ms: number) => {
       currentTime += ms;
     },
-    start: () => navigation.start({ route, destination }),
+    start: () =>
+      navigation.start({
+        route: options.route ?? route,
+        destination: options.destination ?? destination,
+      }),
   };
 }
 
@@ -401,6 +439,66 @@ describe('useNavigation', () => {
     expect(calculateRoute).toHaveBeenCalledTimes(1);
   });
 
+  it('persiste la détection de contresens après un recalcul si le cap opposé demeure', async () => {
+    const { navigation, calculateRoute, emitSample, pointOnAB, start } = setup({ cooldownMs: 0 });
+    const reroutedFromPosition: RouteOption = {
+      ...route,
+      id: 'reroute-north',
+      geometry: [pointOnAB(0.35), B, C],
+      steps: [step0, step1],
+    };
+    calculateRoute.mockResolvedValue([reroutedFromPosition]);
+    start();
+
+    emitSample({ ...pointOnAB(0.4), heading: 0, speed: 10 });
+    emitSample({ ...pointOnAB(0.38), heading: 180, speed: 10 });
+    emitSample({ ...pointOnAB(0.35), heading: 180, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    await flushPromises();
+    expect(navigation.route.value).toEqual(reroutedFromPosition);
+    // Le cap hérité de l'ancien itinéraire ne relance pas immédiatement.
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+
+    // Le cap reste opposé au nouveau tracé : deux nouveaux relevés confirment
+    // un second recalcul, sans rester bloqué sur l'ancien itinéraire.
+    emitSample({ ...pointOnAB(0.33), heading: 180, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    emitSample({ ...pointOnAB(0.31), heading: 180, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(2);
+    await flushPromises();
+    expect(navigation.rerouteCount.value).toBe(2);
+  });
+
+  it('détecte une déviation sans cap GPS fourni grâce au déplacement réel', async () => {
+    const { calculateRoute, emitSample, pointOnAB, start } = setup({
+      routeDriftConfirmations: 10,
+    });
+    calculateRoute.mockResolvedValue([reroutedRoute]);
+    start();
+
+    const base = pointOnAB(0.4);
+    emitSample({ ...base, heading: null, speed: 10 });
+    // Quatre relevés cap absent, déplacement latéral d'environ 5 m vers l'est
+    // (derive latérale sous le seuil de 25 m : seule la direction est en cause).
+    for (let index = 1; index <= 3; index += 1) {
+      emitSample({
+        lat: base.lat,
+        lon: base.lon + index * 0.000064,
+        heading: null,
+        speed: 10,
+      });
+    }
+    expect(calculateRoute).not.toHaveBeenCalled();
+    emitSample({
+      lat: base.lat,
+      lon: base.lon + 4 * 0.000064,
+      heading: null,
+      speed: 10,
+    });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    await flushPromises();
+  });
+
   it('ignore un cap opposé à l’arrêt ou à faible allure et réinitialise la confirmation', async () => {
     const { calculateRoute, emitSample, pointOnAB, start } = setup();
     calculateRoute.mockResolvedValue([reroutedRoute]);
@@ -451,6 +549,169 @@ describe('useNavigation', () => {
     advanceTime(4000);
     emitSample({ ...pointOnAB(0.35), heading: 180, speed: 10 });
     expect(calculateRoute).toHaveBeenCalledTimes(2);
+    await flushPromises();
+  });
+
+  it('recalcule après une déviation de direction intermédiaire soutenue puis la réinitialise', async () => {
+    const { navigation, calculateRoute, emitSample, pointOnAB, start } = setup({
+      routeDriftConfirmations: 10,
+    });
+    calculateRoute.mockResolvedValue([reroutedRoute]);
+    start();
+
+    const eastOfRoute = (fraction: number, lonOffset: number): MapCoords => ({
+      lat: A.lat + (B.lat - A.lat) * fraction,
+      lon: A.lon + lonOffset,
+    });
+
+    emitSample({ ...pointOnAB(0.3), heading: 0, speed: 10 });
+    // Deux relevés à 90° (déviation intermédiaire) sans confirmation suffisante.
+    emitSample({ ...eastOfRoute(0.3, 0.0001), heading: 90, speed: 10 });
+    emitSample({ ...eastOfRoute(0.3, 0.0002), heading: 90, speed: 10 });
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    // Retour sur l'itinéraire avec un cap aligné : la confirmation repart de zéro.
+    emitSample({ ...pointOnAB(0.31), heading: 0, speed: 10 });
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    const positions = [1, 2, 3, 4].map(index => eastOfRoute(0.31, index * 0.0001));
+    for (const position of positions.slice(0, 3)) {
+      emitSample({ ...position, heading: 90, speed: 10 });
+    }
+    expect(calculateRoute).not.toHaveBeenCalled();
+    // Quatrième écart consécutif confirmé (déplacement réel également hors axe).
+    const lastDeviation = positions[3];
+    emitSample({ ...lastDeviation, heading: 90, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    expect(navigation.status.value).toBe('recalculating');
+    expect(calculateRoute.mock.calls[0][0]).toMatchObject({
+      from: lastDeviation,
+      to: destination.coords,
+    });
+    await flushPromises();
+  });
+
+  it('tolère un cap aligné sur le segment suivant à l’approche d’un virage', async () => {
+    const { calculateRoute, emitSample, start } = setup();
+    start();
+
+    const beforeCorner = { lat: B.lat - 60 / 111_320, lon: B.lon };
+    emitSample({ ...beforeCorner, heading: 0, speed: 10 });
+    // À 60 m du sommet, le segment suivant (est) fait partie des directions
+    // tolérées : un cap à 90° ne doit pas déclencher de recalcul.
+    for (let index = 1; index <= 4; index += 1) {
+      emitSample({
+        lat: beforeCorner.lat,
+        lon: beforeCorner.lon + index * 0.00005,
+        heading: 90,
+        speed: 10,
+      });
+    }
+    expect(calculateRoute).not.toHaveBeenCalled();
+  });
+
+  it('recalcule après une dérive latérale soutenue dans le corridor et la réinitialise', async () => {
+    const { navigation, calculateRoute, emitSample, start } = setup();
+    calculateRoute.mockResolvedValue([reroutedRoute]);
+    start();
+
+    const lateralLon = 0.00039;
+    // Deux relevés décalés d'environ 30 m (dans le corridor de 45 m).
+    emitSample({ lat: A.lat, lon: A.lon + lateralLon, heading: 0, speed: 10 });
+    emitSample({ lat: A.lat + 0.0002, lon: A.lon + lateralLon, heading: 0, speed: 10 });
+    expect(navigation.progress.value?.offRoute).toBe(false);
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    // Retour dans l'axe : remise à zéro de la confirmation.
+    emitSample({ lat: A.lat + 0.0004, lon: A.lon, heading: 0, speed: 10 });
+    emitSample({ lat: A.lat + 0.0006, lon: A.lon + lateralLon, heading: 0, speed: 10 });
+    emitSample({ lat: A.lat + 0.0008, lon: A.lon + lateralLon, heading: 0, speed: 10 });
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    const third = { lat: A.lat + 0.001, lon: A.lon + lateralLon };
+    emitSample({ ...third, heading: 0, speed: 10 });
+    expect(calculateRoute).not.toHaveBeenCalled();
+    emitSample({ lat: A.lat + 0.0012, lon: A.lon + lateralLon, heading: 0, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    expect(navigation.status.value).toBe('recalculating');
+    expect(navigation.progress.value?.offRoute).toBe(false);
+    await flushPromises();
+  });
+
+  it('conserve la progression sur une boucle proche d’elle-même et réagit à un raccourci', async () => {
+    const loopC: MapCoords = { lat: B.lat, lon: B.lon + 0.00025 };
+    const loopD: MapCoords = { lat: A.lat, lon: B.lon + 0.00025 };
+    const loopRoute: RouteOption = {
+      id: 'loop',
+      profile: 'car',
+      distanceMeters: 1200,
+      durationSeconds: 120,
+      geometry: [A, B, loopC, loopD],
+      steps: [],
+    };
+    const { navigation, calculateRoute, emitSample, start } = setup({
+      route: loopRoute,
+      destination: { ...destination, coords: loopD },
+    });
+    calculateRoute.mockResolvedValue([reroutedRoute]);
+    start();
+
+    const outbound = { lat: 45.763, lon: A.lon };
+    const shortcut = { lat: 45.763, lon: loopD.lon };
+    emitSample({ ...outbound, heading: 0, speed: 10 });
+    const outboundProgress = navigation.progress.value?.progressMeters ?? 0;
+    expect(outboundProgress).toBeGreaterThan(300);
+    expect(outboundProgress).toBeLessThan(350);
+
+    // Passage sur la branche de retour proche (raccourci) : la projection
+    // globale sauterait de ~450 m, la fenêtre de continuité l'en empêche.
+    emitSample({ ...shortcut, heading: 0, speed: 10 });
+    expect(navigation.progress.value?.progressContinuityViolation).toBe(true);
+    expect(navigation.progress.value?.offRoute).toBe(true);
+    expect(navigation.progress.value?.arrived).toBe(false);
+    expect(navigation.progress.value?.progressMeters).toBeCloseTo(outboundProgress, 0);
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    // Persistance sur la mauvaise branche : deuxième relevé hors corridor → recalcul.
+    emitSample({ lat: 45.7625, lon: loopD.lon, heading: 0, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    expect(navigation.status.value).toBe('recalculating');
+    await flushPromises();
+  });
+
+  it('recalcule après un recul lent à faible allure le long de l’itinéraire', async () => {
+    const { calculateRoute, emitSample, pointOnAB, start } = setup();
+    calculateRoute.mockResolvedValue([reroutedRoute]);
+    start();
+
+    emitSample({ ...pointOnAB(0.5), heading: 0, speed: 1.5 });
+    emitSample({ ...pointOnAB(0.49), heading: 0, speed: 1.5 });
+    emitSample({ ...pointOnAB(0.48), heading: 0, speed: 1.5 });
+    emitSample({ ...pointOnAB(0.47), heading: 0, speed: 1.5 });
+    expect(calculateRoute).not.toHaveBeenCalled();
+
+    // Quatrième régression consécutive (~22 m au total) : recul confirmé.
+    emitSample({ ...pointOnAB(0.46), heading: 0, speed: 1.5 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
+    await flushPromises();
+  });
+
+  it('détecte un recul lent sans cap GPS quand le déplacement reste sous 2 m par relevé', async () => {
+    const { navigation, calculateRoute, emitSample, start } = setup();
+    calculateRoute.mockResolvedValue([reroutedRoute]);
+    start();
+
+    const stepLat = 1.5 / 111_195;
+    const startLat = A.lat + 0.0025;
+    emitSample({ lat: startLat, lon: A.lon, heading: null, speed: 10 });
+    for (let index = 1; index <= 5; index += 1) {
+      emitSample({ lat: startLat - stepLat * index, lon: A.lon, heading: null, speed: 10 });
+    }
+    expect(navigation.heading.value).toBeNull();
+    expect(calculateRoute).not.toHaveBeenCalled();
+    // ~9 m de recul cumulé : seuil de régression atteint au sixième recul.
+    emitSample({ lat: startLat - stepLat * 6, lon: A.lon, heading: null, speed: 10 });
+    expect(calculateRoute).toHaveBeenCalledTimes(1);
     await flushPromises();
   });
 

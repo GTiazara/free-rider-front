@@ -9,27 +9,36 @@ import {
   buildVoiceInstructionText,
   computeCumulativeDistances,
   computeNavigationState,
+  createReverseProgressState,
   createVoiceAnnouncementState,
   deriveGpsSpeedMetersPerSecond,
   formatSpokenDistance,
   haversineDistanceMeters,
+  isDirectionDeviatingFromRoute,
   isGpsSampleOutOfOrder,
   isGpsSampleStaleByAge,
   isOverspeeding,
   isPlausibleGpsMove,
+  isRouteDrifting,
   isWrongWayHeading,
+  isWrongWayHeadingOnRoute,
   normalizeBearing,
   projectOnRoute,
+  projectOnRouteWithinProgress,
   normalizeRouteSpeedLimits,
   resolveCurrentSpeedLimitKmh,
   resolveDirectionCoherence,
   resolveNavigationSteps,
   resolveNavigationHeading,
   resolveRouteBearingAtSegment,
+  resolveRouteBearingCandidates,
+  resolveRouteBearingCandidatesNearProgress,
+  resolveRouteBearingNearSegment,
   sanitizeGpsAccuracyMeters,
   sanitizeGpsSpeedMetersPerSecond,
   selectVoiceAnnouncement,
   stripDistancePrefix,
+  updateReverseProgress,
   type NavigationState,
   type VoiceAnnouncementState,
 } from './navigation';
@@ -693,6 +702,256 @@ describe('cohérence entre cap utilisateur et direction de l’itinéraire', () 
         { wrongWayMinDegrees: 110 },
       ).status,
     ).toBe('wrong-way');
+  });
+});
+
+describe('détection des écarts de direction, dérive latérale et recul lent', () => {
+  it('tolère un virage ou une épingle près du sommet et détecte le contresens loin du virage', () => {
+    // Aller-retour : A → B (nord), puis B → A (sud).
+    const uTurnGeometry: MapCoords[] = [A, B, A];
+    const cumulative = computeCumulativeDistances(uTurnGeometry);
+    const nearCorner = cumulative[1] - 10;
+    expect(
+      resolveRouteBearingCandidatesNearProgress(uTurnGeometry, cumulative, 0, nearCorner),
+    ).toEqual([expect.closeTo(0, 1), expect.closeTo(180, 1)]);
+    // Cap sud aligné sur le segment suivant proche du sommet : toléré.
+    expect(
+      isWrongWayHeadingOnRoute(
+        0,
+        resolveRouteBearingCandidatesNearProgress(uTurnGeometry, cumulative, 0, nearCorner),
+        180,
+        10,
+      ),
+    ).toBe(false);
+    // Loin du sommet, le segment suivant n'est plus toléré : contresens confirmé.
+    const farFromCorner = 100;
+    const farCandidates = resolveRouteBearingCandidatesNearProgress(
+      uTurnGeometry,
+      cumulative,
+      0,
+      farFromCorner,
+    );
+    expect(farCandidates).toEqual([expect.closeTo(0, 1)]);
+    expect(isWrongWayHeadingOnRoute(0, farCandidates, 180, 10)).toBe(true);
+
+    // Variante par index seul (sans distance) : précédent et suivant inclus.
+    expect(resolveRouteBearingCandidates([A, B, { lat: B.lat, lon: B.lon + 0.001 }], 0)).toEqual([
+      expect.closeTo(0, 1),
+      expect.closeTo(90, 0),
+    ]);
+  });
+
+  it('qualifie une déviation intermédiaire et respecte seuils, vitesse et segments proches', () => {
+    expect(isDirectionDeviatingFromRoute(0, 90, 10)).toBe(true);
+    expect(isDirectionDeviatingFromRoute(0, 134, 10)).toBe(true);
+    expect(isDirectionDeviatingFromRoute(0, 60, 10)).toBe(false);
+    expect(isDirectionDeviatingFromRoute(0, 61, 10)).toBe(true);
+    expect(isDirectionDeviatingFromRoute([0, 90], 90, 10)).toBe(false);
+    expect(isDirectionDeviatingFromRoute([0, 180], 180, 10)).toBe(false);
+    expect(isDirectionDeviatingFromRoute([0, 90], 70, 10)).toBe(false);
+    expect(isDirectionDeviatingFromRoute(0, 90, 1.99)).toBe(false);
+    expect(isDirectionDeviatingFromRoute(0, 90, 2)).toBe(true);
+    expect(isDirectionDeviatingFromRoute([], 90, 10)).toBe(false);
+    expect(isDirectionDeviatingFromRoute(null, 90, 10)).toBe(false);
+    expect(isDirectionDeviatingFromRoute(0, null, 10)).toBe(false);
+    expect(isDirectionDeviatingFromRoute(0, Number.NaN, 10)).toBe(false);
+    expect(
+      isDirectionDeviatingFromRoute(0, 90, 10, { angleThresholdDegrees: 100 }),
+    ).toBe(false);
+    expect(
+      isDirectionDeviatingFromRoute(0, 120, 10, { angleThresholdDegrees: 100 }),
+    ).toBe(true);
+  });
+
+  it('détecte une dérive latérale dans le corridor élargi à vitesse exploitable', () => {
+    expect(isRouteDrifting(24.9, 10)).toBe(false);
+    expect(isRouteDrifting(25, 10)).toBe(true);
+    expect(isRouteDrifting(44, 10)).toBe(true);
+    expect(isRouteDrifting(45, 10)).toBe(true);
+    expect(isRouteDrifting(45.1, 10)).toBe(false);
+    expect(isRouteDrifting(30, 1.99)).toBe(false);
+    expect(isRouteDrifting(30, 2)).toBe(true);
+    expect(isRouteDrifting(30, null)).toBe(false);
+    expect(isRouteDrifting(Number.NaN, 10)).toBe(false);
+    expect(isRouteDrifting(30, 10, { thresholdMeters: 35 })).toBe(false);
+    expect(
+      isRouteDrifting(30, 10, { thresholdMeters: 20, offRouteThresholdMeters: 28 }),
+    ).toBe(false);
+  });
+
+  it('borne la projection à une fenêtre de progression et signale une rupture de continuité', () => {
+    // Boucle étroite : deux branches parallèles distantes d'environ 20 m.
+    const loopA: MapCoords = { lat: 45.76, lon: 4.83 };
+    const loopB: MapCoords = { lat: 45.765, lon: 4.83 };
+    const loopC: MapCoords = { lat: 45.765, lon: 4.83025 };
+    const loopD: MapCoords = { lat: 45.76, lon: 4.83025 };
+    const loopRoute = {
+      geometry: [loopA, loopB, loopC, loopD],
+      distanceMeters: 1200,
+      durationSeconds: 120,
+      steps: [],
+    };
+    const shortcut = { lat: 45.763, lon: 4.83025 };
+    const previousProgress = haversineDistanceMeters(loopA, { lat: 45.763, lon: 4.83 });
+
+    // Projection globale : saute sur la branche de retour proche (avance trompeuse).
+    const globalState = computeNavigationState(loopRoute, shortcut);
+    expect(globalState.offRoute).toBe(false);
+    expect(globalState.segmentIndex).toBe(2);
+    expect(globalState.progressMeters).toBeGreaterThan(previousProgress + 300);
+
+    // Fenêtre de continuité : reste sur la branche attendue et signale la rupture.
+    const continuousState = computeNavigationState(loopRoute, shortcut, {
+      previousProgressMeters: previousProgress,
+      progressBackwardToleranceMeters: 100,
+      progressForwardToleranceMeters: 100,
+    });
+    expect(continuousState.segmentIndex).toBe(0);
+    expect(continuousState.progressMeters).toBeGreaterThan(previousProgress - 5);
+    expect(continuousState.progressMeters).toBeLessThan(previousProgress + 5);
+    expect(continuousState.distanceFromRouteMeters).toBeGreaterThan(15);
+    expect(continuousState.distanceFromRouteMeters).toBeLessThan(30);
+    expect(continuousState.offRoute).toBe(true);
+    expect(continuousState.progressContinuityViolation).toBe(true);
+    expect(continuousState.arrived).toBe(false);
+
+    // Revenir sur la branche attendue efface la rupture.
+    const backOnRoute = computeNavigationState(
+      loopRoute,
+      { lat: 45.763, lon: 4.83 },
+      {
+        previousProgressMeters: previousProgress,
+        progressBackwardToleranceMeters: 100,
+        progressForwardToleranceMeters: 100,
+      },
+    );
+    expect(backOnRoute.offRoute).toBe(false);
+    expect(backOnRoute.progressContinuityViolation).toBe(false);
+    expect(backOnRoute.progressMeters).toBeCloseTo(previousProgress, 0);
+
+    // Projection bornée directe : ne sort pas de la fenêtre demandée.
+    const bounded = projectOnRouteWithinProgress(
+      shortcut,
+      loopRoute.geometry,
+      previousProgress - 80,
+      previousProgress + 80,
+    );
+    expect(bounded).not.toBeNull();
+    expect(bounded!.progressMeters).toBeCloseTo(previousProgress, 0);
+  });
+
+  it('fait primer l’arrivée à destination sur la fenêtre de continuité', () => {
+    const start: MapCoords = { lat: 45.76, lon: 4.83 };
+    const end: MapCoords = { lat: 45.77, lon: 4.83 };
+    const straightRoute = {
+      geometry: [start, end],
+      distanceMeters: 1200,
+      durationSeconds: 90,
+      steps: [],
+    };
+    const arrivedState = computeNavigationState(straightRoute, end, {
+      previousProgressMeters: 0,
+      progressForwardToleranceMeters: 100,
+      arrivalThresholdMeters: 25,
+    });
+    expect(arrivedState.progressContinuityViolation).toBe(false);
+    expect(arrivedState.offRoute).toBe(false);
+    expect(arrivedState.arrived).toBe(true);
+    expect(arrivedState.progressMeters).toBeGreaterThan(1000);
+  });
+
+  it('suit un recul lent uniquement après confirmations et régression suffisantes', () => {
+    let state = createReverseProgressState(100);
+    for (const expectedProgress of [96, 92, 88]) {
+      const result = updateReverseProgress(state, {
+        progressMeters: expectedProgress,
+        speedMetersPerSecond: 1.5,
+      });
+      state = result.state;
+      expect(result.confirmed).toBe(false);
+    }
+    const confirmed = updateReverseProgress(state, {
+      progressMeters: 84,
+      speedMetersPerSecond: 1.5,
+    });
+    expect(confirmed.confirmed).toBe(true);
+    expect(confirmed.state.streak).toBe(4);
+    expect(confirmed.state.anchorProgressMeters).toBe(100);
+
+    // Vitesse trop élevée ou progression qui avance : remise à zéro.
+    const fast = updateReverseProgress(confirmed.state, {
+      progressMeters: 80,
+      speedMetersPerSecond: 3,
+    });
+    expect(fast.confirmed).toBe(false);
+    expect(fast.state).toEqual({
+      previousProgressMeters: 80,
+      anchorProgressMeters: 80,
+      streak: 0,
+    });
+    const forward = updateReverseProgress(
+      { previousProgressMeters: 80, anchorProgressMeters: 80, streak: 3 },
+      { progressMeters: 82, speedMetersPerSecond: 1 },
+    );
+    expect(forward.confirmed).toBe(false);
+    expect(forward.state.streak).toBe(0);
+
+    // Réglages explicites : deux confirmations pour 10 m de régression.
+    let custom = createReverseProgressState(100);
+    custom = updateReverseProgress(
+      custom,
+      { progressMeters: 95, speedMetersPerSecond: 1 },
+      { confirmations: 2, minRegressionMeters: 10 },
+    ).state;
+    const customResult = updateReverseProgress(
+      custom,
+      { progressMeters: 90, speedMetersPerSecond: 1 },
+      { confirmations: 2, minRegressionMeters: 10 },
+    );
+    expect(customResult.confirmed).toBe(true);
+
+    // Cap absent : une vitesse non finie reste considérée avec prudence si le
+    // déplacement est bien décroissant ; une progression non finie est ignorée.
+    const noSpeed = updateReverseProgress(confirmed.state, { progressMeters: 70 });
+    expect(noSpeed.confirmed).toBe(true);
+    const invalid = updateReverseProgress(confirmed.state, {
+      progressMeters: Number.NaN,
+      speedMetersPerSecond: 1,
+    });
+    expect(invalid.confirmed).toBe(false);
+    expect(invalid.state).toBe(confirmed.state);
+    const ineligible = updateReverseProgress(confirmed.state, {
+      progressMeters: 70,
+      speedMetersPerSecond: 1,
+      eligible: false,
+    });
+    expect(ineligible.confirmed).toBe(false);
+    expect(ineligible.state.streak).toBe(0);
+  });
+
+  it('retombe sur un cap voisin pour un segment dégénéré', () => {
+    expect(resolveRouteBearingNearSegment([A, A, B], 0)).toBeCloseTo(0, 1);
+    expect(resolveRouteBearingNearSegment([A, B, B], 1)).toBeCloseTo(0, 1);
+    expect(resolveRouteBearingNearSegment([A, A, A], 0)).toBeNull();
+    expect(resolveRouteBearingNearSegment([A, B], 1)).toBeNull();
+
+    const routeWithDegenerate = {
+      geometry: [A, A, B],
+      distanceMeters: AB,
+      durationSeconds: 60,
+      steps: [],
+    };
+    const state = computeNavigationState(routeWithDegenerate, {
+      lat: A.lat + 0.001,
+      lon: A.lon,
+    });
+    expect(state.routeBearingDegrees).toBeCloseTo(0, 1);
+    expect(state.offRoute).toBe(false);
+    const allDegenerate = computeNavigationState(
+      { ...routeWithDegenerate, geometry: [A, A] },
+      A,
+    );
+    expect(allDegenerate.routeBearingDegrees).toBeNull();
   });
 });
 

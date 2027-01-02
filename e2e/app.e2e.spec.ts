@@ -1742,6 +1742,201 @@ test.describe('LogPoseMap 0.3.1 — Non-régression E2E & affichage', () => {
     expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
   });
 
+  test('recalcule après une déviation de direction intermédiaire dans le corridor', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const mid = primaryMidpoint(from, DESTINATION_LYON);
+    const routeHeading = bearingDegrees(from, mid);
+    const crossHeading = (routeHeading + 90) % 360;
+    const base = interpolate(from, mid, 0.4);
+    const movePerpendicular = (meters: number) => {
+      const dLat = (meters * Math.cos(toRadians(crossHeading))) / 111_320;
+      const dLon =
+        (meters * Math.sin(toRadians(crossHeading))) /
+        (111_320 * Math.cos(toRadians(base.lat)));
+      return { lat: base.lat + dLat, lon: base.lon + dLon };
+    };
+
+    // Cap aligné sur le premier segment : aucun recalcul.
+    await emitGeo(page, { ...base, heading: routeHeading, speed: 10 });
+    await page.waitForTimeout(200);
+    expect(requests, 'aucun recalcul sur un cap aligné').toHaveLength(1);
+
+    // Rue transversale : cap et déplacement à ~90° du tracé, à moins de 25 m
+    // latéraux (ni contresens franc, ni hors itinéraire, ni dérive latérale).
+    for (let index = 1; index <= 3; index += 1) {
+      await emitGeo(page, { ...movePerpendicular(index * 5), heading: crossHeading, speed: 10 });
+    }
+    await page.waitForTimeout(200);
+    expect(requests, 'déviation intermédiaire non encore confirmée').toHaveLength(1);
+
+    // Quatrième relevé consécutif hors axe : recalcul déclenché.
+    const deviatedPosition = movePerpendicular(20);
+    await emitGeo(page, { ...deviatedPosition, heading: crossHeading, speed: 10 });
+    await expect.poll(() => requests.length).toBe(2);
+    const reroute = requests[1];
+    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(deviatedPosition.lat, 7);
+    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(deviatedPosition.lon, 7);
+    expect(reroute.searchParams.get('toLat')).toBe('45.75781');
+    expect(reroute.searchParams.get('toLon')).toBe('4.83201');
+
+    await expect(page.locator('.nav-notice-info')).toContainText('Itinéraire recalculé.');
+    await expect(page.locator('.nav-reroute-error')).toHaveCount(0);
+    const afterReroute = await readGeoMock(page);
+    expect(afterReroute.speech.at(-1)).toContain('Itinéraire recalculé.');
+    expect(afterReroute.speech.at(-1)).toContain(MOCK_STREET_START);
+
+    await page.waitForTimeout(900);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-deviation.png`,
+    });
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('recalcule après une dérive latérale soutenue dans le corridor', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const mid = primaryMidpoint(from, DESTINATION_LYON);
+    const routeHeading = bearingDegrees(from, mid);
+    // Rue parallèle à ~30 m du tracé : dans le corridor de 45 m, au-delà du
+    // seuil de dérive latérale (25 m), sans écart de cap.
+    const parallelAt = (fraction: number) => {
+      const point = interpolate(from, mid, fraction);
+      const right = (routeHeading + 90) % 360;
+      const offsetMeters = 30;
+      return {
+        lat: point.lat + (offsetMeters * Math.cos(toRadians(right))) / 111_320,
+        lon:
+          point.lon +
+          (offsetMeters * Math.sin(toRadians(right))) /
+            (111_320 * Math.cos(toRadians(point.lat))),
+      };
+    };
+
+    await emitGeo(page, { ...interpolate(from, mid, 0.35), heading: routeHeading, speed: 10 });
+    await page.waitForTimeout(200);
+    expect(requests, 'aucun recalcul sur l’axe').toHaveLength(1);
+
+    for (let index = 1; index <= 3; index += 1) {
+      await emitGeo(page, {
+        ...parallelAt(0.35 + index * 0.05),
+        heading: routeHeading,
+        speed: 10,
+      });
+    }
+    await page.waitForTimeout(200);
+    expect(requests, 'dérive latérale non encore confirmée').toHaveLength(1);
+
+    const driftedPosition = parallelAt(0.55);
+    await emitGeo(page, { ...driftedPosition, heading: routeHeading, speed: 10 });
+    await expect.poll(() => requests.length).toBe(2);
+    const reroute = requests[1];
+    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(driftedPosition.lat, 7);
+    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(driftedPosition.lon, 7);
+    expect(reroute.searchParams.get('alternatives')).toBe('0');
+
+    await expect(page.locator('.nav-notice-info')).toContainText('Itinéraire recalculé.');
+    await expect(page.locator('.nav-reroute-error')).toHaveCount(0);
+    const afterReroute = await readGeoMock(page);
+    expect(afterReroute.speech.at(-1)).toContain('Itinéraire recalculé.');
+
+    await page.waitForTimeout(900);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-drift.png`,
+    });
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
+  test('recalcule après un recul lent le long de l’itinéraire', async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const startPosition = { lat: 45.764, lon: 4.842 };
+    await installNavigationMocks(page, { initialPosition: startPosition });
+    await mockGeocodingResults(page);
+    const requests = await mockRoutingSuccess(page);
+    await page.goto('/tabs/carte');
+    await page.locator('button[aria-label="Me localiser"]').click();
+    await expect(page.locator('.fr-user-marker')).toBeVisible();
+
+    const planner = await openRoutePlannerFromLyon(page);
+    await expect.poll(() => requests.length).toBe(1);
+    await planner.locator('.route-start-btn').click();
+    await assertNavigationOverlaysHidden(page);
+
+    const from = parseCoords(requests[0]);
+    const mid = primaryMidpoint(from, DESTINATION_LYON);
+    const routeHeading = bearingDegrees(from, mid);
+
+    // Cap encore aligné (ou GPS figé) mais progression décroissante à 1,5 m/s :
+    // quatre relevés lents reculant de ~7 m chacun déclenchent le recalcul.
+    await emitGeo(page, { ...interpolate(from, mid, 0.6), heading: routeHeading, speed: 1.5 });
+    for (let index = 1; index <= 3; index += 1) {
+      await emitGeo(page, {
+        ...interpolate(from, mid, 0.6 - index * 0.01),
+        heading: routeHeading,
+        speed: 1.5,
+      });
+    }
+    await page.waitForTimeout(200);
+    expect(requests, 'recul lent non encore confirmé').toHaveLength(1);
+
+    const reversedPosition = interpolate(from, mid, 0.56);
+    await emitGeo(page, { ...reversedPosition, heading: routeHeading, speed: 1.5 });
+    await expect.poll(() => requests.length).toBe(2);
+    const reroute = requests[1];
+    expect(Number(reroute.searchParams.get('fromLat'))).toBeCloseTo(reversedPosition.lat, 7);
+    expect(Number(reroute.searchParams.get('fromLon'))).toBeCloseTo(reversedPosition.lon, 7);
+    expect(reroute.searchParams.get('alternatives')).toBe('0');
+
+    await expect(page.locator('.nav-notice-info')).toContainText('Itinéraire recalculé.');
+    await expect(page.locator('.nav-reroute-error')).toHaveCount(0);
+    const afterReroute = await readGeoMock(page);
+    expect(afterReroute.speech.at(-1)).toContain('Itinéraire recalculé.');
+
+    await page.waitForTimeout(900);
+    await assertNavigationLayout(page);
+    await page.screenshot({
+      path: `e2e/screenshots/${testInfo.project.name}-navigation-reverse.png`,
+    });
+    expect(pageErrors, 'aucune erreur JS non capturée').toEqual([]);
+  });
+
   test('affiche la cohérence entre le cap utilisateur et la direction de l’itinéraire', async ({ page }, testInfo) => {
     test.setTimeout(90_000);
     const pageErrors: string[] = [];

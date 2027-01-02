@@ -18,6 +18,33 @@ export const DEFAULT_ARRIVAL_OVERSHOOT_METERS = 1000;
 // positifs à l'arrêt ou lors d'un simple virage à angle droit.
 export const DEFAULT_WRONG_WAY_ANGLE_DEGREES = 135;
 export const DEFAULT_WRONG_WAY_MIN_SPEED_METERS_PER_SECOND = 2;
+// Déviation intermédiaire (entre l'écart aligné et le contresens franc) :
+// un cap décalé durablement de plus de 60° par rapport à tous les segments
+// proches (rue transversale, mauvaise direction) est confirmé sur plusieurs
+// relevés pour ne pas réagir à un virage isolé ou à un cap GPS bruité.
+export const DEFAULT_DIRECTION_DEVIATION_ANGLE_DEGREES = 60;
+export const DEFAULT_DIRECTION_DEVIATION_MIN_SPEED_METERS_PER_SECOND = 2;
+export const DEFAULT_DIRECTION_DEVIATION_CONFIRMATIONS = 4;
+// Dérive latérale soutenue dans le corridor élargi : détecte une rue parallèle
+// ou une voie de service sans attendre le seuil hors itinéraire de 45 m.
+export const DEFAULT_ROUTE_DRIFT_THRESHOLD_METERS = 25;
+export const DEFAULT_ROUTE_DRIFT_MIN_SPEED_METERS_PER_SECOND = 2;
+export const DEFAULT_ROUTE_DRIFT_CONFIRMATIONS = 4;
+// Un virage serré ou une épingle ne rend un segment adjacent « courant » que
+// dans une courte zone autour du sommet partagé.
+export const DEFAULT_ADJACENT_SEGMENT_TOLERANCE_METERS = 75;
+// Recul lent : progression qui régresse durablement à une vitesse inférieure au
+// seuil de cap exploitable (marche arrière à faible allure, cap GPS absent).
+export const DEFAULT_REVERSE_PROGRESS_MAX_SPEED_METERS_PER_SECOND = 2;
+export const DEFAULT_REVERSE_PROGRESS_MIN_REGRESSION_METERS = 8;
+export const DEFAULT_REVERSE_PROGRESS_CONFIRMATIONS = 4;
+// Fenêtre de continuité de progression autour du relevé précédent : évite les
+// sauts silencieux entre deux branches proches d'un itinéraire (boucle,
+// raccourci, tracé repassant près de lui-même). L'avance est étendue par
+// l'appelant selon le déplacement réel du relevé.
+export const DEFAULT_PROGRESS_BACKWARD_TOLERANCE_METERS = 100;
+export const DEFAULT_PROGRESS_FORWARD_TOLERANCE_METERS = 100;
+const PROGRESS_CONTINUITY_EPSILON_METERS = 0.5;
 // Cohérence de direction affichée : écart considéré comme aligné jusqu'à 45°.
 export const DEFAULT_DIRECTION_ALIGNED_MAX_DEGREES = 45;
 export const VOICE_FAR_THRESHOLD_METERS = 500;
@@ -47,6 +74,12 @@ export interface NavigationStateOptions {
   arrivalThresholdMeters?: number;
   offRouteThresholdMeters?: number;
   arrivalOvershootMeters?: number;
+  /** Progression du relevé précédent (m) pour restreindre la projection. */
+  previousProgressMeters?: number | null;
+  /** Recul maximal autorisé autour de la progression précédente (m). */
+  progressBackwardToleranceMeters?: number;
+  /** Avance maximale autorisée autour de la progression précédente (m). */
+  progressForwardToleranceMeters?: number;
 }
 
 export interface NavigationState {
@@ -69,6 +102,12 @@ export interface NavigationState {
   /** Direction de l'itinéraire (cap du segment courant) pour comparer le cap. */
   routeBearingDegrees: number | null;
   offRoute: boolean;
+  /**
+   * Vrai quand la position est proche d'une autre portion du tracé (boucle,
+   * raccourci) hors de la fenêtre de progression cohérente avec le relevé
+   * précédent : la progression est bornée à la branche attendue.
+   */
+  progressContinuityViolation?: boolean;
   arrived: boolean;
   routeLengthMeters: number;
 }
@@ -284,6 +323,78 @@ export function resolveRouteBearingAtSegment(
   return bearingDegrees(start, end);
 }
 
+/**
+ * Cap du segment le plus proche de `segmentIndex` qui n'est ni invalide ni
+ * dégénéré : cherche d'abord le segment courant, puis les suivants, puis les
+ * précédents dans la limite de `maxSegmentDistance` segments.
+ */
+export function resolveRouteBearingNearSegment(
+  geometry: readonly MapCoords[],
+  segmentIndex: number,
+  maxSegmentDistance: number = Number.POSITIVE_INFINITY,
+): number | null {
+  if (!Array.isArray(geometry) || geometry.length < 2) return null;
+  if (
+    !Number.isInteger(segmentIndex) ||
+    segmentIndex < 0 ||
+    segmentIndex >= geometry.length - 1
+  ) {
+    return null;
+  }
+  const lastSegmentIndex = geometry.length - 2;
+  const maxOffset = Number.isFinite(maxSegmentDistance)
+    ? Math.max(0, Math.trunc(maxSegmentDistance))
+    : Math.max(segmentIndex, lastSegmentIndex - segmentIndex);
+  for (let offset = 0; offset <= maxOffset; offset += 1) {
+    const forward = segmentIndex + offset;
+    if (forward <= lastSegmentIndex) {
+      const bearing = resolveRouteBearingAtSegment(geometry, forward);
+      if (bearing !== null) return bearing;
+    }
+    if (offset > 0) {
+      const backward = segmentIndex - offset;
+      if (backward >= 0) {
+        const bearing = resolveRouteBearingAtSegment(geometry, backward);
+        if (bearing !== null) return bearing;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Caps des segments proches d'un index (segment précédent, courant, suivant) :
+ * utilisé pour tolérer un virage engagé ou une épingle sans faux positif de
+ * direction. Les doublons angulaires et segments dégénérés sont ignorés.
+ */
+export function resolveRouteBearingCandidates(
+  geometry: readonly MapCoords[],
+  segmentIndex: number,
+  adjacentSegments: number = 1,
+): number[] {
+  if (!Array.isArray(geometry) || geometry.length < 2) return [];
+  if (
+    !Number.isInteger(segmentIndex) ||
+    segmentIndex < 0 ||
+    segmentIndex >= geometry.length - 1
+  ) {
+    return [];
+  }
+  const radius = Math.max(0, Math.trunc(adjacentSegments));
+  const first = Math.max(0, segmentIndex - radius);
+  const last = Math.min(geometry.length - 2, segmentIndex + radius);
+  const bearings: number[] = [];
+  for (let index = first; index <= last; index += 1) {
+    const bearing = resolveRouteBearingAtSegment(geometry, index);
+    if (bearing === null) continue;
+    if (bearings.some(existing => angularDistanceDegrees(existing, bearing) < 0.5)) {
+      continue;
+    }
+    bearings.push(bearing);
+  }
+  return bearings;
+}
+
 export interface WrongWayOptions {
   angleThresholdDegrees?: number;
   minSpeedMetersPerSecond?: number;
@@ -320,6 +431,301 @@ export function isWrongWayHeading(
     Math.max(90, options.angleThresholdDegrees ?? DEFAULT_WRONG_WAY_ANGLE_DEGREES),
   );
   return angularDistanceDegrees(headingDegrees, routeBearingDegrees) >= threshold;
+}
+
+export interface WrongWayRouteOptions extends WrongWayOptions {
+  /** Tolérance d'alignement avec un segment adjacent (virage/épingle). */
+  adjacentAlignedMaxDegrees?: number;
+}
+
+/**
+ * Variante de `isWrongWayHeading` tenant compte des segments adjacents :
+ * un cap opposé au segment courant mais aligné avec le segment précédent ou
+ * suivant correspond à un virage serré ou une épingle, pas à un contresens.
+ */
+export function isWrongWayHeadingOnRoute(
+  routeBearingDegrees: number | null | undefined,
+  nearbyRouteBearings: readonly (number | null | undefined)[] | null | undefined,
+  headingDegrees: number | null | undefined,
+  speedMetersPerSecond: number | null | undefined,
+  options: WrongWayRouteOptions = {},
+): boolean {
+  if (
+    !isWrongWayHeading(routeBearingDegrees, headingDegrees, speedMetersPerSecond, options)
+  ) {
+    return false;
+  }
+  if (typeof headingDegrees !== 'number' || !Number.isFinite(headingDegrees)) return false;
+  if (!Array.isArray(nearbyRouteBearings)) return true;
+  const alignedMax = clamp(
+    options.adjacentAlignedMaxDegrees ?? DEFAULT_DIRECTION_ALIGNED_MAX_DEGREES,
+    0,
+    180,
+  );
+  for (const bearing of nearbyRouteBearings) {
+    if (typeof bearing !== 'number' || !Number.isFinite(bearing)) continue;
+    if (angularDistanceDegrees(headingDegrees, bearing) <= alignedMax) return false;
+  }
+  return true;
+}
+
+/**
+ * Caps de segments proches d'une progression donnée : le segment courant et
+ * les segments adjacents dans la limite de `toleranceMeters` autour de leur
+ * sommet partagé (pour tolérer un virage engagé ou une épingle sans masquer un
+ * contresens commis loin du virage).
+ */
+export function resolveRouteBearingCandidatesNearProgress(
+  geometry: readonly MapCoords[],
+  cumulative: readonly number[],
+  segmentIndex: number,
+  progressMeters: number,
+  options: { adjacentSegments?: number; toleranceMeters?: number } = {},
+): number[] {
+  if (!Array.isArray(geometry) || geometry.length < 2) return [];
+  if (
+    !Number.isInteger(segmentIndex) ||
+    segmentIndex < 0 ||
+    segmentIndex >= geometry.length - 1
+  ) {
+    return [];
+  }
+  if (!Array.isArray(cumulative) || cumulative.length !== geometry.length) return [];
+  const progress = Number.isFinite(progressMeters) ? progressMeters : 0;
+  const adjacentSegments = Math.max(0, Math.trunc(options.adjacentSegments ?? 1));
+  const tolerance = Math.max(
+    0,
+    options.toleranceMeters ?? DEFAULT_ADJACENT_SEGMENT_TOLERANCE_METERS,
+  );
+  const bearings: number[] = [];
+  const pushBearing = (bearing: number | null) => {
+    if (bearing === null || !Number.isFinite(bearing)) return;
+    if (bearings.some(existing => angularDistanceDegrees(existing, bearing) < 0.5)) {
+      return;
+    }
+    bearings.push(bearing);
+  };
+  const lastSegmentIndex = geometry.length - 2;
+  pushBearing(resolveRouteBearingAtSegment(geometry, segmentIndex));
+  for (let offset = 1; offset <= adjacentSegments; offset += 1) {
+    const previousIndex = segmentIndex - offset;
+    if (previousIndex >= 0) {
+      const previousEnd = cumulative[previousIndex + 1] ?? 0;
+      if (progress - previousEnd <= tolerance) {
+        pushBearing(resolveRouteBearingAtSegment(geometry, previousIndex));
+      }
+    }
+    const nextIndex = segmentIndex + offset;
+    if (nextIndex <= lastSegmentIndex) {
+      const nextStart = cumulative[nextIndex] ?? 0;
+      if (nextStart - progress <= tolerance) {
+        pushBearing(resolveRouteBearingAtSegment(geometry, nextIndex));
+      }
+    }
+  }
+  if (bearings.length === 0) {
+    const near = resolveRouteBearingNearSegment(geometry, segmentIndex, adjacentSegments);
+    pushBearing(near);
+  }
+  return bearings;
+}
+
+export interface RouteDriftOptions {
+  thresholdMeters?: number;
+  offRouteThresholdMeters?: number;
+  minSpeedMetersPerSecond?: number;
+}
+
+/**
+ * Indique une dérive latérale soutenue dans le corridor élargi (rue parallèle
+ * ou voie de service) sans attendre le seuil hors itinéraire : la distance au
+ * tracé doit rester significative sans être déjà hors itinéraire, à vitesse
+ * exploitable.
+ */
+export function isRouteDrifting(
+  distanceFromRouteMeters: number | null | undefined,
+  speedMetersPerSecond: number | null | undefined,
+  options: RouteDriftOptions = {},
+): boolean {
+  if (
+    typeof distanceFromRouteMeters !== 'number' ||
+    !Number.isFinite(distanceFromRouteMeters) ||
+    distanceFromRouteMeters < 0
+  ) {
+    return false;
+  }
+  if (
+    typeof speedMetersPerSecond !== 'number' ||
+    !Number.isFinite(speedMetersPerSecond)
+  ) {
+    return false;
+  }
+  const minSpeed = Math.max(
+    0,
+    options.minSpeedMetersPerSecond ?? DEFAULT_ROUTE_DRIFT_MIN_SPEED_METERS_PER_SECOND,
+  );
+  if (speedMetersPerSecond < minSpeed) return false;
+  const threshold = Math.max(
+    0,
+    options.thresholdMeters ?? DEFAULT_ROUTE_DRIFT_THRESHOLD_METERS,
+  );
+  const offRouteThreshold =
+    options.offRouteThresholdMeters ?? DEFAULT_OFF_ROUTE_THRESHOLD_METERS;
+  return distanceFromRouteMeters >= threshold && distanceFromRouteMeters <= offRouteThreshold;
+}
+
+export interface DirectionDeviationOptions {
+  angleThresholdDegrees?: number;
+  minSpeedMetersPerSecond?: number;
+}
+
+/**
+ * Indique si le cap utilisateur s'écarte durablement de la direction de
+ * l'itinéraire sans être un contresens franc : le cap doit différer du seuil
+ * (60° par défaut) de tous les caps de segments proches fournis.
+ */
+export function isDirectionDeviatingFromRoute(
+  routeBearings:
+    | number
+    | readonly (number | null | undefined)[]
+    | null
+    | undefined,
+  headingDegrees: number | null | undefined,
+  speedMetersPerSecond: number | null | undefined,
+  options: DirectionDeviationOptions = {},
+): boolean {
+  if (typeof headingDegrees !== 'number' || !Number.isFinite(headingDegrees)) return false;
+  if (
+    typeof speedMetersPerSecond !== 'number' ||
+    !Number.isFinite(speedMetersPerSecond)
+  ) {
+    return false;
+  }
+  const minSpeed = Math.max(
+    0,
+    options.minSpeedMetersPerSecond ?? DEFAULT_DIRECTION_DEVIATION_MIN_SPEED_METERS_PER_SECOND,
+  );
+  if (speedMetersPerSecond < minSpeed) return false;
+  const rawBearings = Array.isArray(routeBearings)
+    ? routeBearings
+    : routeBearings === null || routeBearings === undefined
+      ? []
+      : [routeBearings];
+  const bearings = rawBearings.filter(
+    (value): value is number => typeof value === 'number' && Number.isFinite(value),
+  );
+  if (bearings.length === 0) return false;
+  const threshold = clamp(
+    options.angleThresholdDegrees ?? DEFAULT_DIRECTION_DEVIATION_ANGLE_DEGREES,
+    0,
+    180,
+  );
+  const minAngle = bearings.reduce(
+    (smallest, bearing) =>
+      Math.min(smallest, angularDistanceDegrees(headingDegrees, bearing)),
+    180,
+  );
+  return minAngle > threshold;
+}
+
+export interface ReverseProgressState {
+  previousProgressMeters: number | null;
+  anchorProgressMeters: number | null;
+  streak: number;
+}
+
+export interface ReverseProgressInput {
+  progressMeters: number;
+  speedMetersPerSecond?: number | null;
+  /** Faux hors itinéraire/après recalcul : remet le suivi à zéro. */
+  eligible?: boolean;
+}
+
+export interface ReverseProgressOptions {
+  maxSpeedMetersPerSecond?: number;
+  minRegressionMeters?: number;
+  confirmations?: number;
+}
+
+export interface ReverseProgressResult {
+  state: ReverseProgressState;
+  confirmed: boolean;
+}
+
+export function createReverseProgressState(
+  initialProgressMeters: number | null = null,
+): ReverseProgressState {
+  const initial =
+    typeof initialProgressMeters === 'number' && Number.isFinite(initialProgressMeters)
+      ? initialProgressMeters
+      : null;
+  return {
+    previousProgressMeters: initial,
+    anchorProgressMeters: initial,
+    streak: 0,
+  };
+}
+
+/**
+ * Suivi pur d'un recul lent le long de l'itinéraire : n'accepte qu'une vitesse
+ * inférieure au seuil de cap exploitable et exige plusieurs relevés
+ * strictement décroissants ainsi qu'une régression nette suffisante pour
+ * ignorer le bruit GPS à l'arrêt.
+ */
+export function updateReverseProgress(
+  state: ReverseProgressState,
+  input: ReverseProgressInput,
+  options: ReverseProgressOptions = {},
+): ReverseProgressResult {
+  const progress = input.progressMeters;
+  if (!Number.isFinite(progress)) {
+    return { state, confirmed: false };
+  }
+  const resetState = (): ReverseProgressState => ({
+    previousProgressMeters: progress,
+    anchorProgressMeters: progress,
+    streak: 0,
+  });
+  if (input.eligible === false) {
+    return { state: resetState(), confirmed: false };
+  }
+  const previous = state.previousProgressMeters;
+  if (previous === null || !Number.isFinite(previous)) {
+    return { state: resetState(), confirmed: false };
+  }
+  const maxSpeed = Math.max(
+    0,
+    options.maxSpeedMetersPerSecond ?? DEFAULT_REVERSE_PROGRESS_MAX_SPEED_METERS_PER_SECOND,
+  );
+  const speed = input.speedMetersPerSecond;
+  const slow = typeof speed !== 'number' || !Number.isFinite(speed) || speed < maxSpeed;
+  const regression = previous - progress;
+  if (!slow || regression < PROGRESS_CONTINUITY_EPSILON_METERS) {
+    return { state: resetState(), confirmed: false };
+  }
+  const anchor =
+    typeof state.anchorProgressMeters === 'number' &&
+    Number.isFinite(state.anchorProgressMeters)
+      ? state.anchorProgressMeters
+      : previous;
+  const streak = state.streak + 1;
+  const confirmations = Math.max(
+    1,
+    Math.trunc(options.confirmations ?? DEFAULT_REVERSE_PROGRESS_CONFIRMATIONS),
+  );
+  const minRegression = Math.max(
+    0,
+    options.minRegressionMeters ?? DEFAULT_REVERSE_PROGRESS_MIN_REGRESSION_METERS,
+  );
+  const confirmed = streak >= confirmations && anchor - progress >= minRegression;
+  return {
+    state: {
+      previousProgressMeters: progress,
+      anchorProgressMeters: anchor,
+      streak,
+    },
+    confirmed,
+  };
 }
 
 export type DirectionCoherenceStatus = 'unknown' | 'aligned' | 'deviating' | 'wrong-way';
@@ -522,6 +928,109 @@ export function projectOnRoute(
     if (!best || distanceMeters < best.distanceMeters) {
       best = {
         point: projection.point,
+        distanceMeters,
+        progressMeters,
+        segmentIndex: i,
+        geometryIndex: i + 1,
+      };
+    }
+  }
+  return best;
+}
+
+/**
+ * Projette un point sur la seule portion de l'itinéraire comprise entre deux
+ * progressions (mètres). Utilisé pour conserver la continuité de progression
+ * sur un itinéraire qui repasse près de lui-même (boucle, raccourci) ou dont
+ * deux branches sont proches.
+ */
+export function projectOnRouteWithinProgress(
+  point: MapCoords,
+  geometry: readonly MapCoords[],
+  progressStartMeters: number,
+  progressEndMeters: number,
+  cumulative?: readonly number[],
+): RouteProjection | null {
+  if (!isValidCoords(point) || !Array.isArray(geometry) || geometry.length === 0) return null;
+  const first = geometry[0];
+  if (!isValidCoords(first)) return null;
+  const distances =
+    Array.isArray(cumulative) && cumulative.length === geometry.length
+      ? cumulative
+      : computeCumulativeDistances(geometry);
+  const total = distances[distances.length - 1] ?? 0;
+  const rawStart = Number.isFinite(progressStartMeters) ? progressStartMeters : 0;
+  const rawEnd = Number.isFinite(progressEndMeters) ? progressEndMeters : total;
+  const low = clamp(Math.min(rawStart, rawEnd), 0, total);
+  const high = clamp(Math.max(rawStart, rawEnd), 0, total);
+
+  if (geometry.length === 1) {
+    if (low > PROGRESS_CONTINUITY_EPSILON_METERS) return null;
+    return {
+      point: { ...first },
+      distanceMeters: haversineDistanceMeters(point, first),
+      progressMeters: 0,
+      segmentIndex: 0,
+      geometryIndex: 0,
+    };
+  }
+
+  const lastSegmentIndex = geometry.length - 2;
+  let lowIndex = 0;
+  let highIndex = lastSegmentIndex;
+  let firstSegment = lastSegmentIndex;
+  while (lowIndex <= highIndex) {
+    const mid = (lowIndex + highIndex) >> 1;
+    const segmentEnd = distances[mid + 1] ?? 0;
+    if (segmentEnd >= low) {
+      firstSegment = mid;
+      highIndex = mid - 1;
+    } else {
+      lowIndex = mid + 1;
+    }
+  }
+
+  let best: RouteProjection | null = null;
+  for (let i = firstSegment; i <= lastSegmentIndex; i += 1) {
+    const segmentStart = distances[i] ?? 0;
+    const segmentEnd = distances[i + 1] ?? segmentStart;
+    if (segmentStart > high + PROGRESS_CONTINUITY_EPSILON_METERS) break;
+    if (segmentEnd < low - PROGRESS_CONTINUITY_EPSILON_METERS) continue;
+    const start = geometry[i];
+    const end = geometry[i + 1];
+    if (!isValidCoords(start) || !isValidCoords(end)) continue;
+
+    const subStart = clamp(Math.max(segmentStart, low), segmentStart, segmentEnd);
+    const subEnd = clamp(Math.min(segmentEnd, high), segmentStart, segmentEnd);
+    if (subEnd < subStart - PROGRESS_CONTINUITY_EPSILON_METERS) continue;
+
+    const segmentLength = segmentEnd - segmentStart;
+    let candidatePoint: MapCoords;
+    let progressMeters: number;
+    if (segmentLength <= PROGRESS_CONTINUITY_EPSILON_METERS) {
+      if (
+        segmentStart < low - PROGRESS_CONTINUITY_EPSILON_METERS ||
+        segmentStart > high + PROGRESS_CONTINUITY_EPSILON_METERS
+      ) {
+        continue;
+      }
+      candidatePoint = { ...start };
+      progressMeters = segmentStart;
+    } else {
+      const minT = clamp((subStart - segmentStart) / segmentLength, 0, 1);
+      const maxT = clamp((subEnd - segmentStart) / segmentLength, minT, 1);
+      const projection = projectOnSegment(point, start, end);
+      const t = clamp(projection.t, minT, maxT);
+      candidatePoint = {
+        lat: start.lat + (end.lat - start.lat) * t,
+        lon: start.lon + (end.lon - start.lon) * t,
+      };
+      progressMeters = segmentStart + segmentLength * t;
+    }
+    const distanceMeters = haversineDistanceMeters(point, candidatePoint);
+    if (!best || distanceMeters < best.distanceMeters) {
+      best = {
+        point: candidatePoint,
         distanceMeters,
         progressMeters,
         segmentIndex: i,
@@ -767,8 +1276,11 @@ export function computeNavigationState(
   const geometry = prepared.geometry;
   const geometryLength = geometry.length;
   const routeLengthMeters = prepared.routeLengthMeters;
-  const projection = prepared.project(position);
+  const offRouteThreshold = options.offRouteThresholdMeters ?? DEFAULT_OFF_ROUTE_THRESHOLD_METERS;
+  const arrivalThreshold = options.arrivalThresholdMeters ?? DEFAULT_ARRIVAL_THRESHOLD_METERS;
+  const maxOvershoot = options.arrivalOvershootMeters ?? DEFAULT_ARRIVAL_OVERSHOOT_METERS;
 
+  let projection = prepared.project(position);
   if (!projection || geometryLength === 0) {
     return { ...createNeutralState(route, position, steps, true), offRoute: false };
   }
@@ -776,15 +1288,62 @@ export function computeNavigationState(
   const stepStartMeters = prepared.stepStartMeters;
   const stepEndMeters = prepared.stepEndMeters;
 
-  const offRouteThreshold = options.offRouteThresholdMeters ?? DEFAULT_OFF_ROUTE_THRESHOLD_METERS;
-  const arrivalThreshold = options.arrivalThresholdMeters ?? DEFAULT_ARRIVAL_THRESHOLD_METERS;
-  const maxOvershoot = options.arrivalOvershootMeters ?? DEFAULT_ARRIVAL_OVERSHOOT_METERS;
   const overshoot = isBeyondDestinationCorridor(
     position,
     geometry,
     Math.max(offRouteThreshold, arrivalThreshold),
     maxOvershoot,
   );
+
+  // La destination prime sur la continuité de progression : un relevé qui
+  // atteint réellement la fin du tracé (ou son corridor de dépassement) ne doit
+  // jamais être bloqué par la fenêtre de progression.
+  const globalProjection = projection;
+  const reachesDestination =
+    geometryLength > 0 &&
+    (overshoot ||
+      (Math.max(0, routeLengthMeters - globalProjection.progressMeters) <= arrivalThreshold &&
+        globalProjection.distanceMeters <= Math.max(offRouteThreshold, arrivalThreshold)));
+
+  let continuityViolation = false;
+  const previousProgress = options.previousProgressMeters;
+  if (
+    !reachesDestination &&
+    typeof previousProgress === 'number' &&
+    Number.isFinite(previousProgress) &&
+    geometryLength > 1
+  ) {
+    const backwardTolerance = Math.max(
+      0,
+      options.progressBackwardToleranceMeters ?? DEFAULT_PROGRESS_BACKWARD_TOLERANCE_METERS,
+    );
+    const forwardTolerance = Math.max(
+      0,
+      options.progressForwardToleranceMeters ?? DEFAULT_PROGRESS_FORWARD_TOLERANCE_METERS,
+    );
+    const maxLength = Math.max(0, routeLengthMeters);
+    const windowStart = clamp(previousProgress - backwardTolerance, 0, maxLength);
+    const windowEnd = clamp(previousProgress + forwardTolerance, 0, maxLength);
+    const restricted = projectOnRouteWithinProgress(
+      position,
+      geometry,
+      windowStart,
+      windowEnd,
+      prepared.cumulative,
+    );
+    if (restricted) {
+      // Le point est proche d'une autre portion du tracé (boucle, raccourci,
+      // branche parallèle) hors de la fenêtre cohérente avec la progression :
+      // on conserve la branche attendue et on signale une rupture de continuité.
+      continuityViolation =
+        globalProjection.distanceMeters <= offRouteThreshold &&
+        (globalProjection.progressMeters <
+          windowStart - PROGRESS_CONTINUITY_EPSILON_METERS ||
+          globalProjection.progressMeters >
+            windowEnd + PROGRESS_CONTINUITY_EPSILON_METERS);
+      projection = restricted;
+    }
+  }
 
   const clampedProgress = clamp(projection.progressMeters, 0, Math.max(0, routeLengthMeters));
   const progressMeters = overshoot ? Math.max(0, routeLengthMeters) : clampedProgress;
@@ -829,7 +1388,9 @@ export function computeNavigationState(
     }
   }
 
-  const offRoute = overshoot ? false : projection.distanceMeters > offRouteThreshold;
+  const offRoute = overshoot
+    ? false
+    : projection.distanceMeters > offRouteThreshold || continuityViolation;
   const arrived =
     geometryLength > 0 &&
     (overshoot ||
@@ -857,8 +1418,9 @@ export function computeNavigationState(
       projection.segmentIndex,
       geometryLength,
     ),
-    routeBearingDegrees: resolveRouteBearingAtSegment(geometry, projection.segmentIndex),
+    routeBearingDegrees: resolveRouteBearingNearSegment(geometry, projection.segmentIndex),
     offRoute,
+    progressContinuityViolation: continuityViolation,
     arrived,
     routeLengthMeters,
   };

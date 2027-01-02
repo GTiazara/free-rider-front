@@ -1,7 +1,10 @@
 import { computed, readonly, ref, shallowRef } from 'vue';
 import { fr } from '@/i18n/fr';
 import type { GeolocationAdapter } from '@/services/geolocation';
-import { disposePreparedNavigationRoute } from '@/services/geo/preparedRoute';
+import {
+  disposePreparedNavigationRoute,
+  prepareNavigationRoute,
+} from '@/services/geo/preparedRoute';
 import {
   createNavigationStorage,
   type NavigationSnapshot,
@@ -23,24 +26,43 @@ import {
   type RouteOption,
 } from '@/types/routing';
 import {
+  bearingDegrees,
   buildStartInstruction,
   computeNavigationState,
+  createReverseProgressState,
   createVoiceAnnouncementState,
   DEFAULT_ARRIVAL_THRESHOLD_METERS,
+  DEFAULT_DIRECTION_DEVIATION_ANGLE_DEGREES,
+  DEFAULT_DIRECTION_DEVIATION_CONFIRMATIONS,
+  DEFAULT_DIRECTION_DEVIATION_MIN_SPEED_METERS_PER_SECOND,
   DEFAULT_OFF_ROUTE_THRESHOLD_METERS,
+  DEFAULT_PROGRESS_BACKWARD_TOLERANCE_METERS,
+  DEFAULT_PROGRESS_FORWARD_TOLERANCE_METERS,
+  DEFAULT_REVERSE_PROGRESS_CONFIRMATIONS,
+  DEFAULT_REVERSE_PROGRESS_MAX_SPEED_METERS_PER_SECOND,
+  DEFAULT_REVERSE_PROGRESS_MIN_REGRESSION_METERS,
+  DEFAULT_ROUTE_DRIFT_CONFIRMATIONS,
+  DEFAULT_ROUTE_DRIFT_MIN_SPEED_METERS_PER_SECOND,
+  DEFAULT_ROUTE_DRIFT_THRESHOLD_METERS,
   deriveGpsSpeedMetersPerSecond,
   GPS_STALE_TIMEOUT_MS,
   haversineDistanceMeters,
+  isDirectionDeviatingFromRoute,
   isGpsSampleOutOfOrder,
   isGpsSampleStaleByAge,
   isPlausibleGpsMove,
-  isWrongWayHeading,
+  isRouteDrifting,
+  isWrongWayHeadingOnRoute,
   MAX_GPS_ACCURACY_METERS,
+  MIN_MOVEMENT_FOR_HEADING_METERS,
   resolveNavigationHeading,
+  resolveRouteBearingCandidatesNearProgress,
   sanitizeGpsAccuracyMeters,
   sanitizeGpsSpeedMetersPerSecond,
   selectVoiceAnnouncement,
+  updateReverseProgress,
   type NavigationState,
+  type ReverseProgressState,
   type VoiceAnnouncementState,
 } from '@/utils/navigation';
 import {
@@ -77,6 +99,17 @@ export interface UseNavigationOptions {
   wrongWayConfirmations?: number;
   wrongWayAngleDegrees?: number;
   wrongWayMinSpeedMetersPerSecond?: number;
+  directionDeviationConfirmations?: number;
+  directionDeviationAngleDegrees?: number;
+  directionDeviationMinSpeedMetersPerSecond?: number;
+  routeDriftConfirmations?: number;
+  routeDriftThresholdMeters?: number;
+  routeDriftMinSpeedMetersPerSecond?: number;
+  reverseProgressConfirmations?: number;
+  reverseProgressMaxSpeedMetersPerSecond?: number;
+  reverseProgressMinRegressionMeters?: number;
+  progressBackwardToleranceMeters?: number;
+  progressForwardToleranceMeters?: number;
   arrivalThresholdMeters?: number;
   rerouteCooldownMs?: number;
   gpsStaleTimeoutMs?: number;
@@ -107,6 +140,50 @@ export function useNavigation(options: UseNavigationOptions) {
   const arrivalThreshold = options.arrivalThresholdMeters ?? DEFAULT_ARRIVAL_THRESHOLD_METERS;
   const offRouteConfirmations = Math.max(1, Math.trunc(options.offRouteConfirmations ?? 2));
   const wrongWayConfirmations = Math.max(1, Math.trunc(options.wrongWayConfirmations ?? 2));
+  const directionDeviationConfirmations = Math.max(
+    1,
+    Math.trunc(options.directionDeviationConfirmations ?? DEFAULT_DIRECTION_DEVIATION_CONFIRMATIONS),
+  );
+  const directionDeviationAngleDegrees =
+    options.directionDeviationAngleDegrees ?? DEFAULT_DIRECTION_DEVIATION_ANGLE_DEGREES;
+  const directionDeviationMinSpeed = Math.max(
+    0,
+    options.directionDeviationMinSpeedMetersPerSecond ??
+      DEFAULT_DIRECTION_DEVIATION_MIN_SPEED_METERS_PER_SECOND,
+  );
+  const routeDriftConfirmations = Math.max(
+    1,
+    Math.trunc(options.routeDriftConfirmations ?? DEFAULT_ROUTE_DRIFT_CONFIRMATIONS),
+  );
+  const routeDriftThreshold = Math.max(
+    0,
+    options.routeDriftThresholdMeters ?? DEFAULT_ROUTE_DRIFT_THRESHOLD_METERS,
+  );
+  const routeDriftMinSpeed = Math.max(
+    0,
+    options.routeDriftMinSpeedMetersPerSecond ?? DEFAULT_ROUTE_DRIFT_MIN_SPEED_METERS_PER_SECOND,
+  );
+  const reverseProgressConfirmations = Math.max(
+    1,
+    Math.trunc(options.reverseProgressConfirmations ?? DEFAULT_REVERSE_PROGRESS_CONFIRMATIONS),
+  );
+  const reverseProgressMaxSpeed = Math.max(
+    0,
+    options.reverseProgressMaxSpeedMetersPerSecond ??
+      DEFAULT_REVERSE_PROGRESS_MAX_SPEED_METERS_PER_SECOND,
+  );
+  const reverseProgressMinRegression = Math.max(
+    0,
+    options.reverseProgressMinRegressionMeters ?? DEFAULT_REVERSE_PROGRESS_MIN_REGRESSION_METERS,
+  );
+  const progressBackwardTolerance = Math.max(
+    0,
+    options.progressBackwardToleranceMeters ?? DEFAULT_PROGRESS_BACKWARD_TOLERANCE_METERS,
+  );
+  const progressForwardTolerance = Math.max(
+    0,
+    options.progressForwardToleranceMeters ?? DEFAULT_PROGRESS_FORWARD_TOLERANCE_METERS,
+  );
   const rerouteCooldownMs = Math.max(0, options.rerouteCooldownMs ?? 4000);
   const gpsStaleTimeoutMs = Math.max(50, options.gpsStaleTimeoutMs ?? GPS_STALE_TIMEOUT_MS);
   const baseSimulationTimeScale = normalizeSimulationTimeScale(options.simulationTimeScale);
@@ -143,6 +220,10 @@ export function useNavigation(options: UseNavigationOptions) {
   let voiceState: VoiceAnnouncementState = createVoiceAnnouncementState();
   let offRouteStreak = 0;
   let wrongWayStreak = 0;
+  let directionDeviationStreak = 0;
+  let routeDriftStreak = 0;
+  let lastOnRouteProgressMeters: number | null = null;
+  let reverseProgressState: ReverseProgressState = createReverseProgressState();
   let lastRerouteAt = Number.NEGATIVE_INFINITY;
   let rerouteInFlight = false;
   let runToken = 0;
@@ -156,6 +237,15 @@ export function useNavigation(options: UseNavigationOptions) {
   function speak(text: string) {
     if (!voiceEnabled.value || !text) return;
     voice.speak(text, { interrupt: true });
+  }
+
+  function resetDetectionTracking(seedProgressMeters: number | null = null) {
+    offRouteStreak = 0;
+    wrongWayStreak = 0;
+    directionDeviationStreak = 0;
+    routeDriftStreak = 0;
+    lastOnRouteProgressMeters = null;
+    reverseProgressState = createReverseProgressState(seedProgressMeters);
   }
 
   function stopWatch() {
@@ -382,6 +472,10 @@ export function useNavigation(options: UseNavigationOptions) {
     scheduleStaleTimer();
 
     const movedDistance = previous ? haversineDistanceMeters(previous, nextPosition) : 0;
+    const movementBearingDegrees =
+      previous && movedDistance >= MIN_MOVEMENT_FOR_HEADING_METERS
+        ? bearingDegrees(previous, nextPosition)
+        : null;
     position.value = nextPosition;
 
     const sampleHeading = resolveNavigationHeading(
@@ -400,19 +494,49 @@ export function useNavigation(options: UseNavigationOptions) {
     accuracyMeters.value = accuracy;
 
     persist();
-    evaluateNavigation(nextPosition);
+    evaluateNavigation(nextPosition, {
+      movementBearingDegrees,
+      movedDistanceMeters: movedDistance,
+      elapsedMs,
+    });
   }
 
   function evaluateNavigation(
     currentPosition: MapCoords,
-    evaluation: { skipWrongWay?: boolean } = {},
+    evaluation: {
+      skipWrongWay?: boolean;
+      movementBearingDegrees?: number | null;
+      movedDistanceMeters?: number;
+      elapsedMs?: number | null;
+    } = {},
   ) {
     const currentRoute = route.value;
     if (!currentRoute) return;
 
+    const movedDistance =
+      typeof evaluation.movedDistanceMeters === 'number' &&
+      Number.isFinite(evaluation.movedDistanceMeters)
+        ? Math.max(0, evaluation.movedDistanceMeters)
+        : 0;
+    const elapsedSeconds =
+      typeof evaluation.elapsedMs === 'number' &&
+      Number.isFinite(evaluation.elapsedMs) &&
+      evaluation.elapsedMs > 0
+        ? Math.min(evaluation.elapsedMs / 1000, 120)
+        : 0;
+    const speed = speedMetersPerSecond.value;
+    const estimatedTravel =
+      typeof speed === 'number' && Number.isFinite(speed) ? speed * elapsedSeconds : 0;
+    const forwardTolerance = Math.max(
+      progressForwardTolerance,
+      Math.max(movedDistance * 1.5, estimatedTravel * 1.5) + 75,
+    );
     const nextProgress = computeNavigationState(currentRoute, currentPosition, {
       arrivalThresholdMeters: arrivalThreshold,
       offRouteThresholdMeters: offRouteThreshold,
+      previousProgressMeters: lastOnRouteProgressMeters,
+      progressBackwardToleranceMeters: progressBackwardTolerance,
+      progressForwardToleranceMeters: forwardTolerance,
     });
     progress.value = nextProgress;
 
@@ -427,7 +551,7 @@ export function useNavigation(options: UseNavigationOptions) {
         runToken += 1;
         rerouteInFlight = false;
         status.value = 'arrived';
-        wrongWayStreak = 0;
+        resetDetectionTracking();
         notice.value = '';
         rerouteError.value = '';
         stopWatch();
@@ -455,15 +579,30 @@ export function useNavigation(options: UseNavigationOptions) {
       offRouteStreak = 0;
     }
 
+    const simulationNeutral = simulationActive.value;
+    const prepared = prepareNavigationRoute(currentRoute);
+    const nearbyRouteBearings =
+      nextProgress.offRoute || nextProgress.segmentIndex < 0 || simulationNeutral
+        ? []
+        : resolveRouteBearingCandidatesNearProgress(
+            prepared.geometry,
+            prepared.cumulative,
+            nextProgress.segmentIndex,
+            nextProgress.progressMeters,
+          );
+
     // Comparaison du cap utilisateur avec la direction courante de l'itinéraire :
     // un demi-tour ou un contre-sens sur le même tracé ne sort pas du corridor
-    // (distance ~0) mais déclenche un recalcul après confirmation.
+    // (distance ~0) mais déclenche un recalcul après confirmation. Les segments
+    // adjacents proches du sommet sont tolérés pour les virages et épingles.
     const wrongWay =
       !evaluation.skipWrongWay &&
+      !simulationNeutral &&
       !nextProgress.offRoute &&
       nextProgress.routeBearingDegrees !== null &&
-      isWrongWayHeading(
+      isWrongWayHeadingOnRoute(
         nextProgress.routeBearingDegrees,
+        nearbyRouteBearings,
         heading.value,
         speedMetersPerSecond.value,
         {
@@ -477,9 +616,95 @@ export function useNavigation(options: UseNavigationOptions) {
       wrongWayStreak = 0;
     }
 
+    // Écart intermédiaire (rue transversale, sortie de l'axe sans atteindre le
+    // demi-tour) : le cap doit différer de tous les segments proches et le
+    // déplacement réel doit confirmer cet écart quand il est exploitable.
+    let deviating = false;
+    if (
+      !evaluation.skipWrongWay &&
+      !simulationNeutral &&
+      !wrongWay &&
+      !nextProgress.offRoute &&
+      nearbyRouteBearings.length > 0
+    ) {
+      const deviationOptions = {
+        angleThresholdDegrees: directionDeviationAngleDegrees,
+        minSpeedMetersPerSecond: directionDeviationMinSpeed,
+      };
+      deviating = isDirectionDeviatingFromRoute(
+        nearbyRouteBearings,
+        heading.value,
+        speedMetersPerSecond.value,
+        deviationOptions,
+      );
+      if (deviating) {
+        const movementBearing = evaluation.movementBearingDegrees;
+        if (typeof movementBearing === 'number' && Number.isFinite(movementBearing)) {
+          deviating = isDirectionDeviatingFromRoute(
+            nearbyRouteBearings,
+            movementBearing,
+            speedMetersPerSecond.value,
+            deviationOptions,
+          );
+        }
+      }
+    }
+    directionDeviationStreak = deviating ? directionDeviationStreak + 1 : 0;
+
+    // Rue parallèle ou voie de service dans le corridor : dérive latérale
+    // soutenue avant même de dépasser le seuil hors itinéraire.
+    const drifting =
+      !simulationNeutral &&
+      !nextProgress.offRoute &&
+      isRouteDrifting(nextProgress.distanceFromRouteMeters, speedMetersPerSecond.value, {
+        thresholdMeters: routeDriftThreshold,
+        offRouteThresholdMeters: offRouteThreshold,
+        minSpeedMetersPerSecond: routeDriftMinSpeed,
+      });
+    routeDriftStreak = drifting ? routeDriftStreak + 1 : 0;
+
+    // Recul lent : progression durablement décroissante à vitesse inférieure
+    // au seuil exploitable (ou cap absent). Couvre une marche arrière lente ou
+    // un GPS sans cap dont le déplacement est inférieur au seuil de dérivation.
+    let reverseConfirmed = false;
+    if (evaluation.skipWrongWay) {
+      reverseProgressState = createReverseProgressState(nextProgress.progressMeters);
+    } else if (nextProgress.offRoute || simulationNeutral) {
+      reverseProgressState = createReverseProgressState();
+    } else {
+      const reverseMaxSpeed =
+        heading.value === null ? Number.POSITIVE_INFINITY : reverseProgressMaxSpeed;
+      const reverse = updateReverseProgress(
+        reverseProgressState,
+        {
+          progressMeters: nextProgress.progressMeters,
+          speedMetersPerSecond: speedMetersPerSecond.value,
+        },
+        {
+          maxSpeedMetersPerSecond: reverseMaxSpeed,
+          minRegressionMeters: reverseProgressMinRegression,
+          confirmations: reverseProgressConfirmations,
+        },
+      );
+      reverseProgressState = reverse.state;
+      reverseConfirmed = reverse.confirmed;
+    }
+
+    // En cas de rupture de continuité (position proche d'une autre branche du
+    // tracé), on conserve la progression bornée comme référence : les relevés
+    // suivants sur la mauvaise branche restent hors corridor tant que
+    // l'utilisateur ne revient pas sur la branche attendue ou n'est pas recalculé.
+    lastOnRouteProgressMeters =
+      nextProgress.offRoute && !nextProgress.progressContinuityViolation
+        ? null
+        : nextProgress.progressMeters;
+
     if (
       offRouteStreak >= offRouteConfirmations ||
-      wrongWayStreak >= wrongWayConfirmations
+      wrongWayStreak >= wrongWayConfirmations ||
+      directionDeviationStreak >= directionDeviationConfirmations ||
+      routeDriftStreak >= routeDriftConfirmations ||
+      reverseConfirmed
     ) {
       void triggerReroute();
     }
@@ -534,8 +759,7 @@ export function useNavigation(options: UseNavigationOptions) {
       rerouteCount.value += 1;
       rerouteInFlight = false;
       status.value = 'navigating';
-      offRouteStreak = 0;
-      wrongWayStreak = 0;
+      resetDetectionTracking();
       rerouteError.value = '';
       notice.value = fr.navigation.rerouted;
       voiceState = createVoiceAnnouncementState(true);
@@ -578,8 +802,7 @@ export function useNavigation(options: UseNavigationOptions) {
     notice.value = '';
     rerouteError.value = '';
     rerouteCount.value = 0;
-    offRouteStreak = 0;
-    wrongWayStreak = 0;
+    resetDetectionTracking();
     lastRerouteAt = Number.NEGATIVE_INFINITY;
     rerouteInFlight = false;
     lastAcceptedTimestamp = null;
@@ -656,8 +879,7 @@ export function useNavigation(options: UseNavigationOptions) {
     resetGpsStale();
     notice.value = '';
     rerouteError.value = '';
-    offRouteStreak = 0;
-    wrongWayStreak = 0;
+    resetDetectionTracking();
     lastRerouteAt = Number.NEGATIVE_INFINITY;
     rerouteInFlight = false;
     lastAcceptedTimestamp = null;
@@ -669,6 +891,10 @@ export function useNavigation(options: UseNavigationOptions) {
           offRouteThresholdMeters: offRouteThreshold,
         })
       : null;
+    if (progress.value && !progress.value.offRoute) {
+      lastOnRouteProgressMeters = progress.value.progressMeters;
+      reverseProgressState = createReverseProgressState(progress.value.progressMeters);
+    }
     attachLifecycle();
     wakeLock.acquire();
     beginWatch();
@@ -695,8 +921,7 @@ export function useNavigation(options: UseNavigationOptions) {
     notice.value = '';
     rerouteError.value = '';
     rerouteCount.value = 0;
-    offRouteStreak = 0;
-    wrongWayStreak = 0;
+    resetDetectionTracking();
     lastRerouteAt = Number.NEGATIVE_INFINITY;
     rerouteInFlight = false;
     lastAcceptedTimestamp = null;
